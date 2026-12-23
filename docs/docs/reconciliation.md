@@ -109,6 +109,7 @@ Held:
 |---|---|
 | Git changes it so it must be recreated, and a refused or foreign application uses it, or an extraneous one with `prune: false` | that application is no longer refused, or is removed or moved off the network |
 | it must be recreated, and a container that no application of this config owns is attached | you detach the container |
+| it must be recreated or removed, and podcd can't verify which containers are attached right before | the next pass that can; `degradedRetryInterval` doesn't apply |
 | it must be recreated, and an application with no runnable version on disk uses it | that application's update has run; the next pass recreates the network |
 | a new network needs a subnet that a network Git dropped still has, and an application or container still uses the old one | you give the new network another subnet, or everything leaves the old network |
 | its recreate failed and the previous network was restored | `degradedRetryInterval` (`0s`: never), a change to that network in Git, or `podcd reconcile` |
@@ -121,6 +122,8 @@ Kept:
 | Git dropped it, and a refused or degraded application uses it, or with `prune: false` a foreign one: `application X on this host still uses it` | that application is no longer refused or degraded, or is removed or moved off the network |
 | Git dropped it, `prune: false`, and none of those uses it (applications podcd manages, extraneous ones and attached containers included): `no longer needed by anything in Git, but pruning is disabled` | `prune: true`, or `podcd prune` |
 
+podcd checks the attached containers when the pass begins, and again right before it recreates or removes a network. A container attached in between holds the network with the same reason. One attached after the second check makes the runtime refuse the operation: the applications on the network restart once, and the next pass holds it.
+
 If a recreate fails, podcd restores the previous network and restarts what ran on it. If the previous network can't be restored, podcd starts nothing on it and the pass reports which applications are down; the next pass creates the network again.
 
 ## Known limits
@@ -128,5 +131,4 @@ If a recreate fails, podcd restores the previous network and restarts what ran o
 | Limit | Issue |
 |---|---|
 | podcd doesn't see a container that shares another container's network namespace (`network_mode: container:X`) | [#85](https://github.com/podcd/podcd/issues/85) |
-| podcd doesn't see a container attached after the pass inspected the host | [#86](https://github.com/podcd/podcd/issues/86) |
 | No end-to-end test fails a network recreate on real podman and docker | [#84](https://github.com/podcd/podcd/issues/84) |

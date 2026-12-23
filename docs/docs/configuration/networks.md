@@ -100,7 +100,7 @@ The rendered `.network` unit is compared with the one on disk, as for pods:
 
 Order within a pass: application deletes, network deletes, network creates and updates, then application restarts, updates and creates. An application on a recreated network restarts before its own update too.
 
-Two kinds of network wait for an update before podcd deletes them: a network that an update moves an application off, and a network that the version restored from an interrupted update joins. podcd deletes them after that update, and not at all in a pass where an update rolled back.
+Two kinds of network wait for an update before podcd deletes them: a network that an update moves an application off, and a network that the version restored from an interrupted update joins. podcd deletes them after that update, and not at all in a pass where an update rolled back or waits for another network.
 
 ### Changing a network
 
@@ -169,10 +169,18 @@ A network Git dropped stays while such an application uses it, and podcd says wh
 
 `podcd plan` shows a held network as `held: <why>`. `podcd status` lists every network the last pass held or kept, with the same reason, whether that pass failed or not.
 
-podcd also holds a network with a container on it that no application of this config owns (no unit, no podcd label, or another agent's). It does so before it stops anything: `container "x" is attached and podcd does not manage it; remove it from the network to continue`. `podcd status` lists the container beside the network. Limits:
+podcd also holds a network with a container on it that no application of this config owns (no unit, no podcd label, or another agent's). It does so before it stops anything: `container "x" is attached and podcd does not manage it; remove it from the network to continue`. `podcd status` lists the container beside the network.
+
+podcd checks the network again right before it recreates or removes it. For a container attached since the pass began, it holds the network with the same reason, and the pass goes on:
+
+- podcd does not restart an application whose networks are all held. If podcd recreated another network of an application before it found this one held, that recreate already stopped the application, so podcd restarts it on its current version. That restart is recovery and leaves the held network as it is.
+- podcd also holds a network that needs the subnet of a held network Git dropped, and a network still to be recreated that an application waiting for a held network uses.
+- If podcd cannot read the host at that point, it holds the network too: `podcd could not verify which containers are attached to it; it tries again on the next pass`. This is not a failed recreate: `degradedRetryInterval` does not apply.
+
+Limits:
 
 - podcd does not see a container that shares another container's network namespace (`network_mode: container:X`). That container goes down with X.
-- podcd does not see a container attached after the pass inspected the host.
+- A container attached between that check and the removal makes the runtime refuse it. The applications on the network restart once, and the next pass holds the network.
 
 If the runtime refuses a recreate, the change stays pending. The pass fails with `network ... stays pending`, and the applications joining the network keep their version (`application ... waits for network ...`).
 

@@ -110,8 +110,8 @@ func TestADroppedNetworkUnderAContainerThatIsNotPodcdsIsHeld(t *testing.T) {
 	}
 }
 
-// A recreate the runtime refuses, for a container attached after the pass inspected the host, changes a setting other
-// than the subnet: the old unit is back, so the next pass still plans the change, sees the container and holds the
+// A recreate the runtime refuses, for a container attached after podcd checked the network again, changes a setting
+// other than the subnet: the old unit is back, so the next pass still plans the change, sees the container and holds the
 // network. It is never reported as up to date.
 func TestAFailedRecreateOfAnotherSettingStaysPending(t *testing.T) {
 	fx := newMxFixture(t)
@@ -120,11 +120,7 @@ func TestAFailedRecreateOfAnotherSettingStaysPending(t *testing.T) {
 		t.Run(rt, func(t *testing.T) {
 			r := newMxRun(t, fx, mxCell{rt: rt, op: "reconcile", net: "internal", host: "running", git: "none", out: "ok", limit: 1})
 			h := r.h
-			h.onNet = func(name string) {
-				if h.apps["stray"] == nil {
-					h.apps["stray"] = &mxApp{foreign: true, ctr: &mxCtr{spec: "stray", state: "running", nets: map[string]int{name: h.nets[name].gen}, orphan: true}}
-				}
-			}
+			h.onStop = h.attach
 			old := h.nets["front"].unit
 
 			r.pass("reconcile") // the one outage: nothing told the pass of the container
@@ -143,7 +139,7 @@ func TestAFailedRecreateOfAnotherSettingStaysPending(t *testing.T) {
 			}
 
 			// The container left: the recreate that failed is not tried again by itself, podcd reconcile tries it.
-			h.onNet = nil
+			h.onStop = nil
 			delete(h.apps, "stray")
 			r.pass("reconcile")
 			if len(h.netStops) > 0 || !strings.Contains(r.lastErr, `network "front" is held: its recreate failed (`) {

@@ -997,6 +997,12 @@ func (r *Runtime) ApplyNetwork(ctx context.Context, net model.Network) (err erro
 	}
 	old, readErr := os.ReadFile(unit.Path)
 	recreate := readErr == nil
+	if recreate {
+		// A container attached since the pass inspected the host holds a recreate: nothing is written or stopped.
+		if _, err := runtime.RecheckNetwork(ctx, r, net.Name); err != nil {
+			return err
+		}
+	}
 
 	if err := atomicfile.Write(unit.Path, unit.Content, 0o644); err != nil {
 		return fmt.Errorf("writing unit for network %s: %w", net.Name, err)
@@ -1121,6 +1127,9 @@ func createNetworkArgs(net model.Network) []string {
 // on it, never forcing, and deletes its record. The record stays until the network is gone: a removal that fails is
 // tried again.
 func (r *Runtime) RemoveNetwork(ctx context.Context, network string) error {
+	if _, err := runtime.RecheckNetwork(ctx, r, network); err != nil {
+		return err
+	}
 	existing, err := r.listNetworks(ctx)
 	if err != nil {
 		return err

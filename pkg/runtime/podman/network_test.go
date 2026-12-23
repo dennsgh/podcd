@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -40,6 +41,13 @@ func calls(f *fake) []string {
 		got = append(got, c.bin+" "+c.args)
 	}
 	return got
+}
+
+// changes returns the calls that change the host: what podcd reads right before a recreate or a removal is left out.
+func changes(f *fake) []string {
+	return slices.DeleteFunc(calls(f), func(c string) bool {
+		return strings.HasPrefix(c, "podman ps ") || strings.HasPrefix(c, "podman network ls ") || strings.HasPrefix(c, "systemctl --user show ")
+	})
 }
 
 func TestInspectReadsNetworkUnitsAndPodmanTogether(t *testing.T) {
@@ -129,7 +137,7 @@ func TestApplyNetworkUpdateRecreatesTheNetwork(t *testing.T) {
 		"podman network rm backend",
 		"systemctl --user start podcd-backend-network.service",
 	}
-	if got := calls(f); strings.Join(got, "|") != strings.Join(want, "|") {
+	if got := changes(f); strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Fatalf("want %v\n got %v", want, got)
 	}
 	content, _ := os.ReadFile(filepath.Join(r.unitDir, "podcd-backend.network"))
@@ -140,7 +148,7 @@ func TestApplyNetworkUpdateRecreatesTheNetwork(t *testing.T) {
 
 func TestApplyNetworkUpdateToleratesANetworkPodmanNoLongerHas(t *testing.T) {
 	r, f := newRuntime(t, func(bin string, args []string) (string, error) {
-		if bin == "podman" {
+		if bin == "podman" && args[0] == "network" && args[1] == "rm" {
 			return "", errors.New(`Error: unable to find network with name or ID backend: network not found`)
 		}
 		return "", nil
@@ -156,7 +164,7 @@ func TestApplyNetworkUpdateToleratesANetworkPodmanNoLongerHas(t *testing.T) {
 
 func TestApplyNetworkReportsANetworkStillInUse(t *testing.T) {
 	r, _ := newRuntime(t, func(bin string, args []string) (string, error) {
-		if bin == "podman" {
+		if bin == "podman" && args[0] == "network" && args[1] == "rm" {
 			return "", errors.New(`Error: "backend" has associated containers with it. Use -f to forcibly delete containers and pods: network is being used`)
 		}
 		return "", nil
@@ -184,11 +192,10 @@ func TestRemoveNetworkStopsDeletesTheUnitAndTheNetwork(t *testing.T) {
 	}
 	want := []string{
 		"systemctl --user stop podcd-backend-network.service",
-		"podman network ls --format json",
 		"podman network rm backend",
 		"systemctl --user daemon-reload",
 	}
-	if got := calls(f); strings.Join(got, "|") != strings.Join(want, "|") {
+	if got := changes(f); strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Fatalf("want %v\n got %v", want, got)
 	}
 	for _, c := range f.calls {
@@ -206,7 +213,7 @@ func TestRemoveNetworkToleratesWhatIsAlreadyGone(t *testing.T) {
 				return "", errors.New("Failed to stop podcd-backend-network.service: Unit podcd-backend-network.service not loaded.")
 			}
 		case "podman":
-			if args[1] == "ls" {
+			if args[0] == "ps" || args[1] == "ls" {
 				return "[]", nil
 			}
 			return "", errors.New("Error: unable to find network with name or ID backend: network not found")
@@ -280,6 +287,85 @@ func TestInspectRecordsTheContainersItDoesNotManageOnANetwork(t *testing.T) {
 	psErr = errors.New("cannot connect to podman")
 	if _, err := r.Inspect(context.Background()); err == nil || !strings.Contains(err.Error(), "listing the containers on each network") {
 		t.Fatalf("a failed query fails the inspect, got %v", err)
+	}
+}
+
+// A container attached since the pass inspected the host, or a host podcd cannot read, holds a recreate and a removal:
+// nothing is written, reloaded, stopped or removed. The application's own containers hold nothing.
+func TestAContainerAttachedLateHoldsTheNetwork(t *testing.T) {
+	const own = `{"Names":["1111-infra"],"Networks":["front"],"PodName":"api"},{"Names":["api-api"],"Networks":["front"],"Labels":{"io.podcd.app":"api"}}`
+	for name, tc := range map[string]struct {
+		ps    string
+		psErr error
+		want  string // "": the network is changed
+	}{
+		"a container":              {ps: "[" + own + `,{"Names":["stray"],"Networks":["front"]}]`, want: `network "front" is held: container "stray" is attached and podcd does not manage it; remove it from the network to continue`},
+		"only podcd's label":       {ps: "[" + own + `,{"Names":["ghost"],"Networks":["front"],"Labels":{"io.podcd.app":"ghost","io.podcd.managed":"true"}}]`, want: `container "ghost" is attached`},
+		"on another network":       {ps: "[" + own + `,{"Names":["stray"],"Networks":["podman"]}]`},
+		"a container with no name": {ps: "[" + own + `,{"Id":"c1","Names":[],"Networks":["front"]}]`, want: `container "c1" is attached`},
+		"a truncated answer":       {ps: "[" + own, want: `network "front" is held: podcd could not verify which containers are attached to it; it tries again on the next pass: `},
+		"podman cannot be read":    {psErr: errors.New("cannot connect to podman"), want: `network "front" is held: podcd could not verify which containers are attached to it; it tries again on the next pass: `},
+	} {
+		for op, change := range map[string]func(*Runtime) error{
+			"recreate": func(r *Runtime) error {
+				return r.ApplyNetwork(context.Background(), model.Network{Name: "front", Internal: true})
+			},
+			"removal": func(r *Runtime) error { return r.RemoveNetwork(context.Background(), "front") },
+		} {
+			t.Run(op+"/"+name, func(t *testing.T) {
+				r, f := newRuntime(t, func(bin string, args []string) (string, error) {
+					switch joined := bin + " " + strings.Join(args, " "); {
+					case strings.HasPrefix(joined, "podman network ls"):
+						return `[{"name":"front","labels":{"io.podcd.network":"front"}}]`, nil
+					case joined == "podman ps --all --pod --format json":
+						return tc.ps, tc.psErr
+					}
+					return "", nil
+				})
+				writeUnit(t, r, app("api"), true)
+				old := writeNetworkUnit(t, r, model.Network{Name: "front"})
+				err := change(r)
+				if tc.want == "" {
+					if err != nil || !f.has("podman", "network rm front") {
+						t.Fatalf("want the network changed, got %v, %v", err, changes(f))
+					}
+					return
+				}
+				var held *runtime.NetworkHeldError
+				if !errors.As(err, &held) || held.Network != "front" || !strings.Contains(err.Error(), tc.want) || !errors.Is(err, tc.psErr) && tc.psErr != nil {
+					t.Fatalf("want %q, got %v", tc.want, err)
+				}
+				if content, _ := os.ReadFile(old.Path); string(content) != string(old.Content) || len(changes(f)) > 0 {
+					t.Fatalf("want nothing changed, got %v and unit\n%s", changes(f), content)
+				}
+			})
+		}
+	}
+}
+
+// A network whose unit is Git's already and whose service is down is started, not recreated, under a container that
+// is not podcd's. One that lacks Git's subnet must be recreated, so it is held.
+func TestAnUnchangedNetworkIsStartedUnderAContainer(t *testing.T) {
+	for subnet, started := range map[string]bool{"10.90.0.0/24": true, "10.91.0.0/24": false} {
+		r, f := newRuntime(t, func(bin string, args []string) (string, error) {
+			switch joined := bin + " " + strings.Join(args, " "); {
+			case strings.HasPrefix(joined, "podman network ls"):
+				return `[{"name":"front","subnets":[{"subnet":"` + subnet + `"}]}]`, nil
+			case joined == "podman ps --all --pod --format json":
+				return `[{"Names":["stray"],"Networks":["front"]}]`, nil
+			}
+			return "", nil
+		})
+		net := model.Network{Name: "front", Subnet: "10.90.0.0/24"}
+		writeNetworkUnit(t, r, net)
+		err := r.ApplyNetwork(context.Background(), net)
+		want := []string{"systemctl --user daemon-reload", "systemctl --user start podcd-front-network.service"}
+		if !started {
+			want = nil
+		}
+		if (err == nil) != started || !slices.Equal(changes(f), want) {
+			t.Errorf("subnet %s: want started %v, got %v, %v", subnet, started, err, changes(f))
+		}
 	}
 }
 

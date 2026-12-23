@@ -54,10 +54,10 @@ func (c mxCell) String() string {
 var (
 	mxRuntimes = []string{"podman", "docker"}
 	mxOps      = []string{"reconcile", "prune", "remove-all"}
-	mxNets     = []string{"none", "add", "delete", "rename-same", "rename-new", "subnet", "internal", "move"}
+	mxNets     = []string{"none", "add", "delete", "rename-same", "rename-new", "subnet", "internal", "move", "both"}
 	mxHosts    = []string{"absent", "running", "stopped", "crash-loop", "crash-loop-deactivating", "unit-gone", "manifest-empty",
 		"interrupted", "interrupted-late", "out-of-sync", "degraded", "degraded-due", "conflict", "foreign", "foreign-net",
-		"interrupted-conflict", "interrupted-broken", "marker-corrupt", "marker-bad", "foreign-on-net", "foreign-labelled", "extraneous", "dropped-back", "invisible-on-net", "marker-stale", "marker-v1", "marker-v1-old"}
+		"interrupted-conflict", "interrupted-broken", "marker-corrupt", "marker-bad", "foreign-on-net", "foreign-labelled", "extraneous", "dropped-back", "invisible-on-net", "attached-late", "marker-stale", "marker-v1", "marker-v1-old"}
 	mxGits     = []string{"none", "update", "create", "delete-prune", "delete-keep"}
 	mxOutcomes = []string{"ok", "fail-pre", "rolled-back", "restore-failed", "cancelled", "exits"}
 )
@@ -69,6 +69,9 @@ func mxDocs(net, git string, before bool) string {
 	type pod struct{ name, image, nets string }
 	subnets := map[string]string{"front": "10.89.1.0/24", "back": "10.89.2.0/24"}
 	front := "front"
+	if net == "both" { // api on two networks, each recreated
+		subnets["extra"] = "10.89.3.0/24"
+	}
 	api, apiImage := true, "aaaa"
 	webImage := "1111"
 	if !before {
@@ -87,6 +90,8 @@ func mxDocs(net, git string, before bool) string {
 			}
 		case "subnet":
 			subnets["front"] = "10.89.5.0/24"
+		case "both":
+			subnets["front"], subnets["extra"] = "10.89.5.0/24", "10.89.6.0/24"
 		case "internal": // a recreate the subnet does not show
 			subnets["front"] += ", internal: true"
 		case "move":
@@ -101,11 +106,11 @@ func mxDocs(net, git string, before bool) string {
 		}
 	}
 	apiNets := front
-	if !before && net == "add" {
+	if !before && net == "add" || net == "both" {
 		apiNets = "front,extra"
 	}
 	cacheNet := front // cache shares api's network where it stays, so a recreate takes it down too
-	if !slices.Contains([]string{"none", "add", "subnet", "internal"}, net) {
+	if !slices.Contains([]string{"none", "add", "subnet", "internal", "both"}, net) {
 		cacheNet = "back"
 	}
 	pods := []pod{{"cache", "dddd", cacheNet}, {"web", webImage, "back"}}
@@ -242,10 +247,12 @@ func (fx *mxFixture) possible(c mxCell) bool {
 	case c.out != "cancelled" && !limitMatters && c.limit != 1:
 	case c.out == "restore-failed" && !slices.Contains([]string{"running", "stopped", "unit-gone", "manifest-empty", "degraded-due"}, c.host):
 	case c.net == "add" && !slices.Contains([]string{"running", "unit-gone", "absent", "degraded"}, c.host):
-	case c.git == "update" && !slices.Contains([]string{"none", "subnet", "internal"}, c.net): // the network change already updates api
-	case c.net == "internal" && (c.op != "reconcile" || !slices.Contains([]string{"running", "manifest-empty", "foreign-on-net", "invisible-on-net"}, c.host)): // as subnet, on fewer hosts
+	case c.git == "update" && !slices.Contains([]string{"none", "subnet", "internal", "both"}, c.net): // the network change already updates api
+	case c.net == "internal" && (c.op != "reconcile" || !slices.Contains([]string{"running", "manifest-empty", "foreign-on-net", "invisible-on-net", "attached-late"}, c.host)): // as subnet, on fewer hosts
+	case c.net == "both" && (c.op != "reconcile" || !slices.Contains([]string{"running", "manifest-empty", "foreign-on-net", "attached-late"}, c.host)): // attached-late: extra is recreated, then front held
+	case c.host == "attached-late" && (c.git == "create" || c.op == "reconcile" && (c.net == "none" || c.net == "add") || !slices.Contains([]string{"ok", "fail-pre", "rolled-back"}, c.out)): // a network of the host must change
 	case c.out == "cancelled" && !slices.Contains([]string{"running", "degraded-due", "interrupted"}, c.host):
-	case deleted && !slices.Contains([]string{"running", "crash-loop", "unit-gone", "interrupted", "conflict", "interrupted-broken", "marker-corrupt", "marker-bad", "foreign-on-net", "foreign-labelled", "extraneous", "marker-stale"}, c.host):
+	case deleted && !slices.Contains([]string{"running", "crash-loop", "unit-gone", "interrupted", "conflict", "interrupted-broken", "marker-corrupt", "marker-bad", "foreign-on-net", "foreign-labelled", "extraneous", "attached-late", "marker-stale"}, c.host):
 	case (c.host == "foreign" || c.host == "foreign-labelled") && c.net != "none" && c.net != "subnet": // api is refused, whatever else changes
 	case c.host == "foreign-on-net" && c.git == "create":
 	case c.host == "extraneous" && (c.op != "reconcile" || c.net != "none" && c.net != "subnet" || c.git == "create" || c.git == "update"):
@@ -256,7 +263,7 @@ func (fx *mxFixture) possible(c mxCell) bool {
 	case c.host == "invisible-on-net" && (c.op != "reconcile" || !slices.Contains([]string{"none", "subnet", "internal"}, c.net) || c.git != "none" && c.git != "update"):
 	case c.host == "conflict" && c.git != "none" && c.git != "delete-prune", c.host == "interrupted-conflict" && c.git != "none":
 	case c.op == "remove-all" && (c.net != "none" || c.git != "none" || c.out != "ok" ||
-		!slices.Contains([]string{"running", "unit-gone", "conflict", "foreign-on-net", "foreign-labelled"}, c.host)):
+		!slices.Contains([]string{"running", "unit-gone", "conflict", "foreign-on-net", "foreign-labelled", "attached-late"}, c.host)):
 	case c.op == "prune" && (c.out != "ok" || c.git != "none" && (c.git != "delete-prune" || !slices.Contains([]string{"conflict", "foreign-on-net"}, c.host)) || !slices.Contains([]string{"delete", "rename-new", "move", "subnet"}, c.net) ||
 		!slices.Contains([]string{"running", "unit-gone", "degraded", "conflict", "foreign-on-net"}, c.host)):
 	default:
@@ -316,7 +323,14 @@ func (fx *mxFixture) seed(t *testing.T, c mxCell, h *mxHost, store *mxStore) {
 		install(v1, true)
 	case "invisible-on-net": // and a container on front podcd cannot see: no unit, no label
 		install(v1, true)
-		h.apps["stray"] = &mxApp{foreign: true, ctr: &mxCtr{spec: "stray", state: "running", nets: map[string]int{"front": h.nets["front"].gen}, orphan: true}}
+		h.attach("front")
+	case "attached-late": // the same container, attached once the pass has inspected the host
+		install(v1, true)
+		h.onNet = func(name string) {
+			if name == "front" {
+				h.attach(name)
+			}
+		}
 	case "extraneous": // and old, podcd's, on front, which Git never declares
 		install(v1, true)
 		old := v1
@@ -523,12 +537,17 @@ func (r *mxRun) checkHost() {
 	}
 }
 
-// inv10: a held network is left as it is: no pass stops an app on it. A network operation that fails has stopped
-// nothing: what it took down, it brings back.
+// inv10: a held network never causes a stop: neither its own operation nor one on another network, run while it is
+// held, stops an app on it. One case is no stop under a hold: the recreate of another network of the app stopped it
+// before podcd found this one held, by trying it later in the pass. Bringing the app back is recovery from that
+// recreate, and inv4 requires it. A network operation that fails has stopped nothing: what it took down, it brings back.
 func (r *mxRun) checkHeld(errText string) {
 	for _, st := range r.h.netStops {
 		for _, n := range st.nets {
-			if strings.Contains(errText, `network "`+n+`" is held: `) {
+			// Tried only after the stop: held since then. One held from the start, or for another hold, is never tried.
+			tried := slices.IndexFunc(r.h.calls, func(c string) bool { return c == "apply network "+n || c == "remove network "+n })
+			before := tried > slices.Index(r.h.calls, st.op)
+			if strings.Contains(errText, `network "`+n+`" is held: `) && !before {
 				r.violate("inv10: network %s is held, but %s stopped %s on it", n, st.op, st.app)
 			}
 		}
@@ -684,7 +703,7 @@ func (r *mxRun) checkEnd() {
 	if strings.Contains(r.lastErr, "podcd waits until it leaves") && !untouchable {
 		r.violate("inv1: a network waits for a refused or foreign app, but there is none: %s", firstLine(r.lastErr))
 	}
-	if strings.Contains(r.lastErr, "is attached and podcd does not manage it") && !untouchable && r.c.host != "invisible-on-net" {
+	if strings.Contains(r.lastErr, "is attached and podcd does not manage it") && !untouchable && r.c.host != "invisible-on-net" && r.c.host != "attached-late" {
 		r.violate("inv1: a network waits for a container that is not podcd's, but there is none: %s", firstLine(r.lastErr))
 	}
 	for _, n := range r.desired.Networks {

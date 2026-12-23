@@ -6,7 +6,6 @@ import (
 	"cmp"
 	"fmt"
 	"maps"
-	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -180,7 +179,7 @@ func planNetworks(desired model.DesiredState, actual model.ActualState, rend *re
 			recreated[net.Name] = true
 			act(model.ActionUpdate, "configuration in Git changed; podcd recreates the network and restarts every application on it",
 				unitDiff(contentLines(string(cur.UnitContent)), contentLines(string(unit.Content)))...)
-		case SubnetDiffers(cur, *net):
+		case cur.SubnetDiffers(*net):
 			// A recreate that failed after its unit was written: the unit matches Git, the network does not.
 			recreated[net.Name] = true
 			act(model.ActionUpdate, fmt.Sprintf("the network has subnet %s but Git says %s; podcd recreates it and restarts every application on it",
@@ -253,24 +252,6 @@ func onDiskNetworks(unit []byte) []string {
 		}
 	}
 	return names
-}
-
-// SubnetDiffers reports whether a network the runtime has lacks the subnet Git gives it. Subnets compare as prefixes:
-// the runtime reports 10.89.1.0/24 for 10.89.1.5/24.
-func SubnetDiffers(cur model.ActualNetwork, net model.Network) bool {
-	if net.Subnet == "" || !cur.Exists || len(cur.Subnets) == 0 {
-		return false
-	}
-	return !slices.ContainsFunc(cur.Subnets, func(s string) bool { return samePrefix(s, net.Subnet) })
-}
-
-func samePrefix(a, b string) bool {
-	pa, errA := netip.ParsePrefix(a)
-	pb, errB := netip.ParsePrefix(b)
-	if errA != nil || errB != nil {
-		return a == b
-	}
-	return pa.Masked() == pb.Masked()
 }
 
 // OnDiskSubnet is the subnet a network unit on disk sets, or "".
