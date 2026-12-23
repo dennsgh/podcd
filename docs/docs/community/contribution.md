@@ -15,7 +15,7 @@ make lint             # golangci-lint
 
 ## Pull requests
 
-The PR title is a [Conventional Commit](https://www.conventionalcommits.org/) line (`feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:`). It becomes the squash commit and drives the release notes and version bump.
+The PR title is a [Conventional Commit](https://www.conventionalcommits.org/) line (`feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:`). It becomes the squash commit, or the commit's own subject does when the PR has one commit, and drives the release notes and version bump.
 
 If the change breaks a config file or a repository layout, end a commit message with a `BREAKING CHANGE:` footer. The release reads only the footer, not a `!` after the type.
 
