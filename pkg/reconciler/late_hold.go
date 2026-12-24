@@ -3,6 +3,7 @@ package reconciler
 import (
 	"cmp"
 	"errors"
+	"log/slog"
 	"maps"
 	"slices"
 
@@ -16,16 +17,32 @@ import (
 type lateHolds struct {
 	desired  model.DesiredState
 	actual   model.ActualState
+	planned  []model.Action   // the network changes the pass has not started
 	networks map[string]error // why each network is held
 	apps     map[string]error // why each application of Git on one waits
+	log      *slog.Logger
 }
 
-func newLateHolds(desired model.DesiredState, actual model.ActualState) *lateHolds {
-	return &lateHolds{desired: desired, actual: actual, networks: map[string]error{}, apps: map[string]error{}}
+func newLateHolds(desired model.DesiredState, actual model.ActualState, plan model.Plan, log *slog.Logger) *lateHolds {
+	l := &lateHolds{desired: desired, actual: actual, networks: map[string]error{}, apps: map[string]error{}, log: log}
+	for _, a := range plan.Actions {
+		if a.Kind == model.KindNetwork && a.Type != model.ActionNoOp {
+			l.planned = append(l.planned, a)
+		}
+	}
+	return l
+}
+
+// start takes a network change off the planned ones: once it runs, no other hold can stop it.
+func (l *lateHolds) start(network string) {
+	l.planned = slices.DeleteFunc(l.planned, func(a model.Action) bool { return a.App == network })
 }
 
 // attached records the containers the runtime found on a network.
 func (l *lateHolds) attached(network string, containers []string) {
+	if l.actual.Networks == nil {
+		l.actual.Networks = map[string]model.ActualNetwork{}
+	}
 	cur := l.actual.Networks[network]
 	cur.Attached = containers
 	l.actual.Networks[network] = cur
@@ -34,7 +51,7 @@ func (l *lateHolds) attached(network string, containers []string) {
 // follows says why a network change waits on what is held already: an application that waits runs on the network, or
 // the network needs the subnet of a dropped one that stays. Empty when it does not.
 func (l *lateHolds) follows(a model.Action) string {
-	if a.Network == nil || len(l.networks) == 0 {
+	if a.Network == nil {
 		return ""
 	}
 	if apps := planner.Users(a.App, l.actual, l.apps); a.Type == model.ActionUpdate && len(apps) > 0 {
@@ -49,8 +66,27 @@ func (l *lateHolds) follows(a model.Action) string {
 	return ""
 }
 
-// hold holds a network, and with it the applications of Git on it.
+// hold holds a network, and at once every planned change that waits on it: one that ran first, for its name sorts
+// first, would stop an application of a network held already.
 func (l *lateHolds) hold(network, why string) {
+	l.add(network, why)
+	for more := true; more; {
+		more = false
+		for _, a := range l.planned {
+			if l.networks[a.App] != nil {
+				continue
+			}
+			if why := l.follows(a); why != "" {
+				l.add(a.App, why)
+				more = true
+			}
+		}
+	}
+}
+
+// add holds one network, and with it the applications of Git on it.
+func (l *lateHolds) add(network, why string) {
+	l.log.Warn("holding the network", "network", network, "reason", why)
 	l.networks[network] = heldError(network, why)
 	for _, app := range l.desired.Applications {
 		if slices.Contains(app.Networks, network) {

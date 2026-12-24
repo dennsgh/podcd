@@ -3,6 +3,7 @@ package reconciler
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"slices"
 	"strings"
 	"testing"
@@ -180,6 +181,51 @@ func TestALateHoldUnderAnApplicationOnTwoNetworks(t *testing.T) {
 			t.Fatalf("want api, which the recreate of extra stopped, running again: %v\n%s", r.h.calls, r.h.snapshot())
 		}
 	})
+}
+
+// One hold can bring the next: zold, which Git dropped, is held for a late container and keeps the subnet front is to
+// get, so front is held, and extra with it, for api is on both. extra sorts before front: all are held before any runs.
+func TestALateHoldBringsTheNextOnesAtOnce(t *testing.T) {
+	fx := newMxFixture(t)
+	for _, rt := range mxRuntimes {
+		t.Run(rt, func(t *testing.T) {
+			r := newMxRun(t, fx, mxCell{rt: rt, op: "reconcile", net: "both", host: "running", git: "none", out: "ok", limit: 1})
+			h := r.h
+			old, err := h.rend.RenderNetwork(model.Network{Name: "zold", Subnet: "10.89.5.0/24"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.nets["zold"] = &mxNet{unit: old.Content, subnet: "10.89.5.0/24", exists: true, gen: 1}
+			h.onNet = func(name string) {
+				if name == "zold" {
+					h.attach(name)
+				}
+			}
+			api, cache := h.apps["api"].ctr, h.apps["cache"].ctr
+			r.pass("reconcile")
+			first := r.lastErr
+			if len(h.netStops) > 0 || did(h, "apply network extra") || did(h, "apply network front") || h.apps["api"].ctr != api || h.apps["cache"].ctr != cache || len(r.violations) > 0 {
+				t.Fatalf("want nothing stopped, got calls %v, %v", h.calls, r.violations)
+			}
+			for _, held := range []string{`network "zold" is held: Git dropped it, but ` + strayOn, `network "front" is held: it needs subnet 10.89.5.0/24`, `network "extra" is held: it must be recreated, but refused or foreign application api uses it`} {
+				if !strings.Contains(first, held) {
+					t.Fatalf("want %q, got %s", held, first)
+				}
+			}
+			if r.pass("reconcile"); r.lastErr != first || len(h.netStops) > 0 {
+				t.Fatalf("want the next pass to say the same and stop nothing:\n%s\n%s", first, r.lastErr)
+			}
+		})
+	}
+}
+
+// A runtime may report no networks at all; a hold of one records its containers all the same.
+func TestALateHoldOnAHostWithoutNetworks(t *testing.T) {
+	l := newLateHolds(model.DesiredState{}, model.ActualState{}, model.Plan{}, slog.New(slog.DiscardHandler))
+	l.attached("front", []string{"stray"})
+	if l.hold("front", "why"); l.networks["front"] == nil || consumers("front", l.actual) != `container "stray" is attached` {
+		t.Fatalf("want front held with its container, got %v, %+v", l.networks, l.actual.Networks)
+	}
 }
 
 // The matrix's invariant 10 itself: which stops of an application on a held network it allows.

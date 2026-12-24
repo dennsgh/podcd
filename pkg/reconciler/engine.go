@@ -590,7 +590,7 @@ func (e *Engine) Reconcile(ctx context.Context, opts Options) (Result, error) {
 		return res, err
 	}
 
-	late := newLateHolds(desired, actual)
+	late := newLateHolds(desired, actual, plan, e.log)
 	applied, retried, applyErr := e.apply(ctx, plan, desired, late, &st)
 	res.Applied = applied
 	if len(late.networks) > 0 {
@@ -775,11 +775,10 @@ func (e *Engine) apply(ctx context.Context, plan model.Plan, desired model.Desir
 			}
 		}
 		if action.Kind == model.KindNetwork {
-			if why := late.follows(action); why != "" {
-				e.log.Warn("holding the network", "network", action.App, "reason", why)
-				late.hold(action.App, why)
-				continue
+			if late.networks[action.App] != nil {
+				continue // held since the pass held another network
 			}
+			late.start(action.App)
 			// A late delete waits on updates moving off the network; one that rolled back or was not put back is
 			// still on it.
 			if action.Type == model.ActionDelete && (len(retries) > 0 || len(recovering) > 0) {
@@ -797,7 +796,6 @@ func (e *Engine) apply(ctx context.Context, plan model.Plan, desired model.Desir
 				if action.Type == model.ActionDelete {
 					why = gitDropped + held.Why()
 				}
-				e.log.Warn("holding the network", "network", action.App, "reason", why)
 				late.attached(action.App, held.Containers)
 				late.hold(action.App, why)
 				continue
