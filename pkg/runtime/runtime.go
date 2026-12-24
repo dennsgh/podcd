@@ -65,6 +65,11 @@ type Runtime interface {
 	// recreate stops anything it checks the network again (RecheckNetwork).
 	ApplyNetwork(ctx context.Context, net model.Network) error
 
+	// StartNetwork brings back a network whose definition on disk is the
+	// specified one. It creates a network that is missing, and leaves one that
+	// exists and everything on it alone.
+	StartNetwork(ctx context.Context, net model.Network) error
+
 	// RemoveNetwork removes a network's definition and the network itself.
 	// It fails, rather than forces, when something still uses the network, and
 	// checks the network again (RecheckNetwork) before it stops anything.
@@ -84,7 +89,7 @@ var ErrNetworkLost = errors.New("podcd could not restore the previous network")
 
 // NetworkHeldError is what ApplyNetwork (a recreate) and RemoveNetwork return when they changed and stopped nothing:
 // a container that no application of this config owns is on the network, or podcd could not verify what is. It is no
-// failed recreate: the next pass tries again.
+// failed recreate.
 type NetworkHeldError struct {
 	Network    string
 	Containers []string // found on the network; empty with Err
@@ -97,10 +102,11 @@ func (e *NetworkHeldError) Error() string {
 
 func (e *NetworkHeldError) Unwrap() error { return e.Err }
 
-// Why is the reason and the next step, without the network's name.
+// Why is the reason without the network's name. When podcd could not verify what is attached, the caller adds the next
+// step: a pass and a command try again in different ways.
 func (e *NetworkHeldError) Why() string {
 	if e.Err != nil {
-		return fmt.Sprintf("podcd could not verify which containers are attached to it; it tries again on the next pass: %v", e.Err)
+		return fmt.Sprintf("podcd could not verify which containers are attached to it (%v)", e.Err)
 	}
 	return AttachedReason(e.Containers)
 }
@@ -111,17 +117,21 @@ func AttachedReason(containers []string) string {
 }
 
 // RecheckNetwork reads the host again, right before a network is recreated or removed: a container may be attached
-// since the pass inspected it. The ownership rules are Inspect's. The error is a *NetworkHeldError.
-func RecheckNetwork(ctx context.Context, rt Runtime, network string) (model.ActualNetwork, error) {
+// since the pass inspected it. The ownership rules are Inspect's. The error is a *NetworkHeldError, or that of a
+// cancelled ctx.
+func RecheckNetwork(ctx context.Context, rt Runtime, network string) error {
 	st, err := rt.Inspect(ctx)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if err != nil {
-		return model.ActualNetwork{}, &NetworkHeldError{Network: network, Err: err}
+		return &NetworkHeldError{Network: network, Err: err}
 	}
 	cur := st.Networks[network]
 	if cur.Exists && len(cur.Attached) > 0 {
-		return cur, &NetworkHeldError{Network: network, Containers: cur.Attached}
+		return &NetworkHeldError{Network: network, Containers: cur.Attached}
 	}
-	return cur, nil
+	return nil
 }
 
 // CheckOwnership marks, after Inspect, an application whose evidence disagrees as an ownership conflict: a unit file

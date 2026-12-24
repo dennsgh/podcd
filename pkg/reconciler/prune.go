@@ -225,6 +225,9 @@ func (e *Engine) removeApps(ctx context.Context, targets, networks []string, act
 			res.InUse = append(res.InUse, name+" ("+attachedTo(held.Containers)+")")
 			continue
 		}
+		if held != nil {
+			err = fmt.Errorf("%w; run the command again", err)
+		}
 		if err != nil {
 			res.Failed["network "+name] = err
 			e.log.Error("could not remove network", "network", name, "error", err)

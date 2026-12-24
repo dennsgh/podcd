@@ -3,6 +3,7 @@ package reconciler
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"slices"
 	"strings"
@@ -82,6 +83,15 @@ func TestAContainerAttachedLateHoldsTheRemoval(t *testing.T) {
 				t.Fatalf("want api moved off front, front held in the plan: %v\n%s", r.violations, strings.Join(r.log, "\n"))
 			}
 		})
+		t.Run(rt+"/prune", func(t *testing.T) {
+			r := newMxRun(t, fx, mxCell{rt: rt, op: "prune", net: "rename-new", host: "attached-late", git: "none", out: "ok", limit: 1})
+			delete(r.h.apps, "api") // nothing of podcd is left on front
+			delete(r.h.apps, "cache")
+			res, err := r.e.Prune(context.Background())
+			if err != nil || !res.OK() || !did(r.h, "remove network front") || !slices.Equal(res.InUse, []string{`front (container "stray" is attached)`}) || r.h.nets["front"] == nil {
+				t.Fatalf("want front left as in use, got %+v, %v", res, err)
+			}
+		})
 		t.Run(rt+"/remove --all", func(t *testing.T) {
 			r := newMxRun(t, fx, mxCell{rt: rt, op: "remove-all", net: "none", host: "attached-late", git: "none", out: "ok", limit: 1})
 			res, err := r.e.Remove(context.Background(), nil, true)
@@ -142,7 +152,7 @@ func TestALateHoldUnderAnApplicationOnTwoNetworks(t *testing.T) {
 				t.Fatalf("want nothing on either network stopped, got calls %v, %v", r.h.calls, r.violations)
 			}
 			if !strings.Contains(r.lastErr, `network "extra" is held: it must be recreated, but `+strayOn) ||
-				!strings.Contains(r.lastErr, `network "front" is held: it must be recreated, but refused or foreign application api uses it, so podcd waits until it leaves`) {
+				!strings.Contains(r.lastErr, `network "front" is held: it must be recreated, but application "api" on it waits for network "extra", which is held`) {
 				t.Fatalf("want both networks held, got %s", r.lastErr)
 			}
 		})
@@ -207,7 +217,7 @@ func TestALateHoldBringsTheNextOnesAtOnce(t *testing.T) {
 			if len(h.netStops) > 0 || did(h, "apply network extra") || did(h, "apply network front") || h.apps["api"].ctr != api || h.apps["cache"].ctr != cache || len(r.violations) > 0 {
 				t.Fatalf("want nothing stopped, got calls %v, %v", h.calls, r.violations)
 			}
-			for _, held := range []string{`network "zold" is held: Git dropped it, but ` + strayOn, `network "front" is held: it needs subnet 10.89.5.0/24`, `network "extra" is held: it must be recreated, but refused or foreign application api uses it`} {
+			for _, held := range []string{`network "zold" is held: Git dropped it, but ` + strayOn, `network "front" is held: it needs subnet 10.89.5.0/24`, `network "extra" is held: it must be recreated, but application "api" on it waits for network "front", which is held`} {
 				if !strings.Contains(first, held) {
 					t.Fatalf("want %q, got %s", held, first)
 				}
@@ -223,6 +233,7 @@ func TestALateHoldBringsTheNextOnesAtOnce(t *testing.T) {
 func TestALateHoldOnAHostWithoutNetworks(t *testing.T) {
 	l := newLateHolds(model.DesiredState{}, model.ActualState{}, model.Plan{}, slog.New(slog.DiscardHandler))
 	l.attached("front", []string{"stray"})
+	l.attached("front", nil) // podcd could not verify it: no word that the container left
 	if l.hold("front", "why"); l.networks["front"] == nil || consumers("front", l.actual) != `container "stray" is attached` {
 		t.Fatalf("want front held with its container, got %v, %+v", l.networks, l.actual.Networks)
 	}
@@ -235,16 +246,18 @@ func TestInvariant10AllowsOnlyAStopFromBeforeTheHold(t *testing.T) {
 		calls []string
 		op    string // the network operation that stopped api, which is on front and extra
 		allow bool
+		plan  string // the reason of front's action in the plan
 	}{
-		"another network's recreate, then front is tried and held": {[]string{"apply network extra", "apply network front", "restart api"}, "apply network extra", true},
-		"another network's recreate, then front's removal is held": {[]string{"apply network extra", "remove network front", "restart api"}, "apply network extra", true},
-		"front's own recreate":                                        {[]string{"apply network extra", "apply network front", "restart api"}, "apply network front", false},
-		"front's own removal":                                         {[]string{"remove network front"}, "remove network front", false},
-		"another network's recreate after the hold":                   {[]string{"apply network front", "apply network other", "restart api"}, "apply network other", false},
-		"another network's recreate under a hold the pass began with": {[]string{"apply network extra", "restart api"}, "apply network extra", false},
+		"another network's recreate, then front is tried and held": {calls: []string{"apply network extra", "apply network front", "restart api"}, op: "apply network extra", allow: true},
+		"another network's recreate, then front's removal is held": {calls: []string{"apply network extra", "remove network front", "restart api"}, op: "apply network extra", allow: true},
+		"front's own recreate":                                        {calls: []string{"apply network extra", "apply network front", "restart api"}, op: "apply network front", allow: false},
+		"front's own removal":                                         {calls: []string{"remove network front"}, op: "remove network front", allow: false},
+		"another network's recreate after the hold":                   {calls: []string{"apply network front", "apply network other", "restart api"}, op: "apply network other", allow: false},
+		"another network's recreate under a hold the pass began with": {calls: []string{"apply network extra", "restart api"}, op: "apply network extra", allow: false},
+		"a hold the plan began with, on a network tried all the same": {calls: []string{"apply network extra", "apply network front", "restart api"}, op: "apply network extra", plan: "held: why"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			r := &mxRun{h: newMxHost(false)}
+			r := &mxRun{h: newMxHost(false), lastPlan: model.Plan{Actions: []model.Action{{Kind: model.KindNetwork, App: "front", Reason: tc.plan}}}}
 			r.h.calls, r.h.netStops = tc.calls, []mxStop{{app: "api", op: tc.op, nets: []string{"extra", "front"}}}
 			r.checkHeld(held)
 			if (len(r.violations) == 0) != tc.allow {
@@ -266,7 +279,7 @@ func TestANetworkPodcdCannotCheckIsHeld(t *testing.T) {
 			r.pass("reconcile")
 			st, _ := r.store.Load()
 			if len(h.netStops) > 0 || did(h, "restart api") || len(st.Networks) > 0 ||
-				!strings.Contains(r.lastErr, `network "front" is held: it must be recreated, but podcd could not verify which containers are attached to it; it tries again on the next pass: injected: cannot connect`) {
+				!strings.Contains(r.lastErr, `network "front" is held: it must be recreated, but podcd could not verify which containers are attached to it (injected: cannot connect); podcd tries again on the next pass`) {
 				t.Fatalf("want front held and nothing stopped, got calls %v, error %s", h.calls, r.lastErr)
 			}
 			if strings.Contains(r.lastErr, "is attached") || strings.Contains(r.lastErr, "stays pending") || !r.runsGit("web") {
@@ -276,6 +289,34 @@ func TestANetworkPodcdCannotCheckIsHeld(t *testing.T) {
 			r.pass("reconcile")
 			if r.lastErr != "" || !r.runsGit("api") || h.nets["front"].subnet != "10.89.5.0/24" {
 				t.Fatalf("want front recreated on the next pass, got %s", r.lastErr)
+			}
+		})
+		t.Run(rt+"/remove --all", func(t *testing.T) {
+			r := newMxRun(t, fx, mxCell{rt: rt, op: "remove-all", net: "none", host: "running", git: "none", out: "ok", limit: 1})
+			r.h.onNet = func(string) { r.h.inspectErr = errors.New("injected: cannot connect") }
+			res, err := r.e.Remove(context.Background(), nil, true)
+			want := `network "front" is held: podcd could not verify which containers are attached to it (injected: cannot connect); run the command again`
+			if err != nil || res.OK() || fmt.Sprint(res.Failed["network front"]) != want || r.h.nets["front"] == nil {
+				t.Fatalf("want front left and failed with %q, got %+v, %v", want, res, err)
+			}
+		})
+		t.Run(rt+"/a cancelled pass", func(t *testing.T) { // it says nothing about the network
+			r := newMxRun(t, fx, mxCell{rt: rt, op: "reconcile", net: "subnet", host: "running", git: "none", out: "ok", limit: 1})
+			r.h.onNet = func(string) { r.h.cancel() }
+			r.pass("reconcile")
+			if len(r.h.netStops) > 0 || strings.Contains(r.lastErr, "is held") || !strings.Contains(r.lastErr, context.Canceled.Error()) {
+				t.Fatalf("want the pass cancelled and nothing held or stopped, got calls %v, error %s", r.h.calls, r.lastErr)
+			}
+		})
+		t.Run(rt+"/one that is gone is created, not held", func(t *testing.T) {
+			r := newMxRun(t, fx, mxCell{rt: rt, op: "reconcile", net: "none", host: "running", git: "update", out: "ok", limit: 1})
+			h := r.h
+			h.nets["front"].exists = false // removed by hand, and what ran on it with it
+			h.apps["api"].ctr, h.apps["cache"].ctr = nil, nil
+			h.onNet = func(string) { h.inspectErr = errors.New("injected: cannot connect") }
+			r.pass("reconcile")
+			if !did(h, "start network front") || !h.nets["front"].exists || !r.runsGit("api") || !r.runsGit("cache") || strings.Contains(r.lastErr, "is held") {
+				t.Fatalf("want front created and its applications running, got calls %v, error %s", h.calls, r.lastErr)
 			}
 		})
 		t.Run(rt+"/only the network it cannot verify", func(t *testing.T) {

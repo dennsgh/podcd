@@ -303,8 +303,8 @@ func TestAContainerAttachedLateHoldsTheNetwork(t *testing.T) {
 		"only podcd's label":       {ps: "[" + own + `,{"Names":["ghost"],"Networks":["front"],"Labels":{"io.podcd.app":"ghost","io.podcd.managed":"true"}}]`, want: `container "ghost" is attached`},
 		"on another network":       {ps: "[" + own + `,{"Names":["stray"],"Networks":["podman"]}]`},
 		"a container with no name": {ps: "[" + own + `,{"Id":"c1","Names":[],"Networks":["front"]}]`, want: `container "c1" is attached`},
-		"a truncated answer":       {ps: "[" + own, want: `network "front" is held: podcd could not verify which containers are attached to it; it tries again on the next pass: `},
-		"podman cannot be read":    {psErr: errors.New("cannot connect to podman"), want: `network "front" is held: podcd could not verify which containers are attached to it; it tries again on the next pass: `},
+		"a truncated answer":       {ps: "[" + own, want: `network "front" is held: podcd could not verify which containers are attached to it (`},
+		"podman cannot be read":    {psErr: errors.New("cannot connect to podman"), want: `network "front" is held: podcd could not verify which containers are attached to it (`},
 	} {
 		for op, change := range map[string]func(*Runtime) error{
 			"recreate": func(r *Runtime) error {
@@ -343,28 +343,26 @@ func TestAContainerAttachedLateHoldsTheNetwork(t *testing.T) {
 	}
 }
 
-// A network whose unit is Git's already and whose service is down is started, not recreated, under a container that
-// is not podcd's. One that lacks Git's subnet must be recreated, so it is held.
-func TestAnUnchangedNetworkIsStartedUnderAContainer(t *testing.T) {
-	for subnet, started := range map[string]bool{"10.90.0.0/24": true, "10.91.0.0/24": false} {
+// A network that is Git's already is started, not recreated, whatever is on it. The service of a network that is gone
+// is still active, so it is stopped first: otherwise systemd starts nothing.
+func TestStartNetwork(t *testing.T) {
+	for listed, want := range map[string][]string{
+		`[{"name":"front"}]`: {"systemctl --user daemon-reload", "systemctl --user start podcd-front-network.service"},
+		"[]":                 {"systemctl --user daemon-reload", "systemctl --user stop podcd-front-network.service", "systemctl --user start podcd-front-network.service"},
+	} {
 		r, f := newRuntime(t, func(bin string, args []string) (string, error) {
 			switch joined := bin + " " + strings.Join(args, " "); {
 			case strings.HasPrefix(joined, "podman network ls"):
-				return `[{"name":"front","subnets":[{"subnet":"` + subnet + `"}]}]`, nil
+				return listed, nil
 			case joined == "podman ps --all --pod --format json":
 				return `[{"Names":["stray"],"Networks":["front"]}]`, nil
 			}
 			return "", nil
 		})
-		net := model.Network{Name: "front", Subnet: "10.90.0.0/24"}
+		net := model.Network{Name: "front"}
 		writeNetworkUnit(t, r, net)
-		err := r.ApplyNetwork(context.Background(), net)
-		want := []string{"systemctl --user daemon-reload", "systemctl --user start podcd-front-network.service"}
-		if !started {
-			want = nil
-		}
-		if (err == nil) != started || !slices.Equal(changes(f), want) {
-			t.Errorf("subnet %s: want started %v, got %v, %v", subnet, started, err, changes(f))
+		if err := r.StartNetwork(context.Background(), net); err != nil || !slices.Equal(changes(f), want) {
+			t.Errorf("podman lists %s: want %v, got %v, %v", listed, want, changes(f), err)
 		}
 	}
 }

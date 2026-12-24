@@ -4,7 +4,6 @@ package podman
 // recreate (Quadlet's --ignore keeps an existing one) and remove them.
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -187,12 +186,8 @@ func (r *Runtime) ApplyNetwork(ctx context.Context, net model.Network) (err erro
 	old, readErr := os.ReadFile(unit.Path)
 	recreate := readErr == nil
 	if recreate {
-		if cur, err := runtime.RecheckNetwork(ctx, r, net.Name); err != nil {
-			// Git's version already, only its service is down: starting it keeps the network and what is on it.
-			if len(cur.Attached) == 0 || !bytes.Equal(old, unit.Content) || cur.SubnetDiffers(net) {
-				return err
-			}
-			recreate = false
+		if err := runtime.RecheckNetwork(ctx, r, net.Name); err != nil {
+			return err
 		}
 	}
 
@@ -230,6 +225,28 @@ func (r *Runtime) ApplyNetwork(ctx context.Context, net model.Network) (err erro
 	return nil
 }
 
+// StartNetwork starts the network's service: Quadlet creates a network that is missing and keeps one that exists. The
+// service stays active after its network is gone, and starting it then does nothing: it is stopped first.
+func (r *Runtime) StartNetwork(ctx context.Context, net model.Network) error {
+	existing, _, err := r.listNetworks(ctx)
+	if err != nil {
+		return err
+	}
+	if err := r.daemonReload(ctx); err != nil {
+		return err
+	}
+	service := renderer.NetworkServiceName(net.Name)
+	if _, exists := existing[net.Name]; !exists {
+		if _, err := r.systemctlRun(ctx, "stop", service); err != nil && !unitUnknown(err) {
+			return fmt.Errorf("stopping %s: %w", service, err)
+		}
+	}
+	if _, err := r.systemctlRun(ctx, "start", service); err != nil {
+		return fmt.Errorf("starting %s: %w", service, err)
+	}
+	return nil
+}
+
 // restoreNetwork writes the unit a failed recreate replaced and starts it: the network is created as it was, or kept
 // if it was never removed. It is back only when podman lists it.
 func (r *Runtime) restoreNetwork(ctx context.Context, name string, unit renderer.NetworkUnit, old []byte) error {
@@ -253,7 +270,7 @@ func (r *Runtime) restoreNetwork(ctx context.Context, name string, unit renderer
 // forcing, and deletes the unit. The unit stays until the network is gone: a removal that fails is tried again. A
 // container attached since the pass inspected the host holds it, as in ApplyNetwork.
 func (r *Runtime) RemoveNetwork(ctx context.Context, network string) error {
-	if _, err := runtime.RecheckNetwork(ctx, r, network); err != nil {
+	if err := runtime.RecheckNetwork(ctx, r, network); err != nil {
 		return err
 	}
 	service := renderer.NetworkServiceName(network)

@@ -1057,8 +1057,8 @@ func TestAContainerAttachedLateHoldsTheNetwork(t *testing.T) {
 		"a container":           {ps: own + `{"Names":"stray","Networks":"bridge,front","Labels":""}`, want: `network "front" is held: container "stray" is attached and podcd does not manage it; remove it from the network to continue`},
 		"only podcd's label":    {ps: own + `{"Names":"ghost","Networks":"front","Labels":"io.podcd.app=ghost,io.podcd.managed=true"}`, want: `container "ghost" is attached`},
 		"on another network":    {ps: own + `{"Names":"stray","Networks":"bridge","Labels":""}`},
-		"a truncated answer":    {ps: own + `{"Names":"stray","Netw`, want: `network "front" is held: podcd could not verify which containers are attached to it; it tries again on the next pass: `},
-		"docker cannot be read": {psErr: errors.New("cannot connect to the docker daemon"), want: `network "front" is held: podcd could not verify which containers are attached to it; it tries again on the next pass: `},
+		"a truncated answer":    {ps: own + `{"Names":"stray","Netw`, want: `network "front" is held: podcd could not verify which containers are attached to it (`},
+		"docker cannot be read": {psErr: errors.New("cannot connect to the docker daemon"), want: `network "front" is held: podcd could not verify which containers are attached to it (`},
 	} {
 		for op, change := range map[string]func(*Runtime) error{
 			"recreate": func(r *Runtime) error {
@@ -1097,6 +1097,22 @@ func TestAContainerAttachedLateHoldsTheNetwork(t *testing.T) {
 					t.Fatalf("want nothing changed, got %+v and record\n%s", f.calls, content)
 				}
 			})
+		}
+	}
+}
+
+// A network that is Git's already is created if docker lost it, and left alone, with whatever is on it, if not.
+func TestStartNetwork(t *testing.T) {
+	for listed, create := range map[string]bool{`{"Name":"front","Labels":""}` + "\n": false, "": true} {
+		r, f := newRuntime(t, func(_ string, args []string) (string, error) {
+			if strings.HasPrefix(strings.Join(args, " "), "network ls") {
+				return listed, nil
+			}
+			return "", nil
+		})
+		writeNetworkRecord(t, r, "front")
+		if err := r.StartNetwork(context.Background(), model.Network{Name: "front"}); err != nil || f.has("network create") != create || f.has("stop ") || f.has("network rm") {
+			t.Errorf("docker lists %q: want created %v and nothing stopped, got %+v, %v", listed, create, f.calls, err)
 		}
 	}
 }

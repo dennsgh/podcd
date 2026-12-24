@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
-	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -403,24 +402,6 @@ type ActualNetwork struct {
 	// when it is tried next. Set by the engine from its state, not by Inspect.
 	RecreateFailed string   `json:"recreateFailed,omitempty"`
 	Attached       []string `json:"attached,omitempty"`
-}
-
-// SubnetDiffers reports whether a network the runtime has lacks the subnet Git gives it. Subnets compare as prefixes:
-// the runtime reports 10.89.1.0/24 for 10.89.1.5/24.
-func (n ActualNetwork) SubnetDiffers(net Network) bool {
-	if net.Subnet == "" || !n.Exists || len(n.Subnets) == 0 {
-		return false
-	}
-	return !slices.ContainsFunc(n.Subnets, func(s string) bool { return samePrefix(s, net.Subnet) })
-}
-
-func samePrefix(a, b string) bool {
-	pa, errA := netip.ParsePrefix(a)
-	pb, errB := netip.ParsePrefix(b)
-	if errA != nil || errB != nil {
-		return a == b
-	}
-	return pa.Masked() == pb.Masked()
 }
 
 // ActualState is the observed state of the whole host.

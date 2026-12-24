@@ -169,13 +169,13 @@ A network Git dropped stays while such an application uses it, and podcd says wh
 
 `podcd plan` shows a held network as `held: <why>`. `podcd status` lists every network the last pass held or kept, with the same reason, whether that pass failed or not.
 
-podcd also holds a network with a container on it that no application of this config owns (no unit, no podcd label, or another agent's). It does so before it stops anything: `container "x" is attached and podcd does not manage it; remove it from the network to continue`. `podcd status` lists the container beside the network.
+podcd also holds a network with a container on it that no application of this config owns (no unit, no podcd label, or another agent's). It does so before it stops anything: `container "x" is attached and podcd does not manage it; remove it from the network to continue`. `podcd status` lists the container beside the network, by its ID if podman reports no name.
 
 podcd checks the network again right before it recreates or removes it. For a container attached since the pass began, it holds the network with the same reason, and the pass goes on:
 
 - podcd does not restart an application whose networks are all held. If podcd recreated another network of an application before it found this one held, that recreate already stopped the application, so podcd restarts it on its current version. That restart is recovery and leaves the held network as it is.
-- podcd also holds a network that needs the subnet of a held network Git dropped, and a network still to be recreated that an application waiting for a held network uses.
-- If podcd cannot read the host at that point, it holds the network too: `podcd could not verify which containers are attached to it; it tries again on the next pass`. This is not a failed recreate: `degradedRetryInterval` does not apply.
+- podcd also holds a network that needs the subnet of a held network Git dropped, and a network still to be recreated that an application waiting for a held network uses (`application "x" on it waits for network "y", which is held`).
+- If podcd cannot read the host at that point, it holds the network too: `podcd could not verify which containers are attached to it (<error>); podcd tries again on the next pass`. This is not a failed recreate: `degradedRetryInterval` does not apply. `podcd prune` and `podcd remove --all` fail for that network and say `run the command again`.
 
 Limits:
 

@@ -182,6 +182,10 @@ func (f *fakeRuntime) ApplyNetwork(_ context.Context, net model.Network) error {
 	return nil
 }
 
+func (f *fakeRuntime) StartNetwork(ctx context.Context, net model.Network) error {
+	return f.ApplyNetwork(ctx, net)
+}
+
 func (f *fakeRuntime) RemoveNetwork(_ context.Context, name string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()

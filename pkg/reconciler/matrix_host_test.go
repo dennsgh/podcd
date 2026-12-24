@@ -565,7 +565,7 @@ func (h *mxHost) ApplyNetwork(ctx context.Context, net model.Network) error {
 	}
 	recreate, old := n.unit != nil, n.unit
 	if recreate { // before anything is written, as both runtimes do
-		if _, err := runtime.RecheckNetwork(ctx, h, net.Name); err != nil {
+		if err := runtime.RecheckNetwork(ctx, h, net.Name); err != nil {
 			return err
 		}
 	}
@@ -614,6 +614,18 @@ func (h *mxHost) ApplyNetwork(ctx context.Context, net model.Network) error {
 	return nil
 }
 
+func (h *mxHost) StartNetwork(_ context.Context, net model.Network) error {
+	h.calls = append(h.calls, "start network "+net.Name)
+	if h.onNet != nil {
+		h.onNet(net.Name)
+	}
+	if h.nets[net.Name].exists {
+		return nil
+	}
+	h.stopDependents(net.Name) // the service of a network that is gone is still active: it is stopped first
+	return h.createNet(net.Name)
+}
+
 func (h *mxHost) RemoveNetwork(ctx context.Context, name string) error {
 	h.calls = append(h.calls, "remove network "+name)
 	n := h.nets[name]
@@ -627,7 +639,7 @@ func (h *mxHost) RemoveNetwork(ctx context.Context, name string) error {
 	if h.onNet != nil {
 		h.onNet(name)
 	}
-	if _, err := runtime.RecheckNetwork(ctx, h, name); err != nil {
+	if err := runtime.RecheckNetwork(ctx, h, name); err != nil {
 		return err
 	}
 	for _, app := range h.runningOn(name) {

@@ -283,21 +283,24 @@ func refuseConflicts(desired *model.DesiredState, actual model.ActualState, rend
 	}
 	// What podcd may not stop on a network, each with its next step: the refused and foreign applications that use it,
 	// the containers on it that are not podcd's, and the applications a stop would leave down.
+	waits := map[string]string{} // an application refused only for a held network: that network
 	users := func(network string) string {
 		var names, why []string
 		for _, name := range actual.Names() {
-			if (refused[name] != nil || foreign(name)) && planner.UsedBy(network, actual, map[string]bool{name: true}) {
+			if waits[name] == "" && (refused[name] != nil || foreign(name)) && planner.UsedBy(network, actual, map[string]bool{name: true}) {
 				names = append(names, name)
 			}
 		}
 		if len(names) > 0 {
-			why = append(why, refusedUse(names))
+			why = append(why, fmt.Sprintf("refused or foreign application %s uses it, so podcd waits until it leaves", strings.Join(names, ", ")))
 		}
 		if c := actual.Networks[network].Attached; len(c) > 0 {
 			why = append(why, runtime.AttachedReason(c))
 		}
 		for _, name := range actual.Names() {
-			if unrunnable(name) && !slices.Contains(names, name) && planner.UsedBy(network, actual, map[string]bool{name: true}) {
+			if waits[name] != "" && planner.UsedBy(network, actual, map[string]bool{name: true}) {
+				why = append(why, waitsFor(name, waits[name]))
+			} else if unrunnable(name) && !slices.Contains(names, name) && planner.UsedBy(network, actual, map[string]bool{name: true}) {
 				why = append(why, fmt.Sprintf("%q runs with no runnable version on disk, so podcd updates it first", name))
 			}
 		}
@@ -317,7 +320,7 @@ func refuseConflicts(desired *model.DesiredState, actual model.ActualState, rend
 			switch {
 			case held[n.Name] != nil:
 				continue
-			case cur.UnitFile != "" && rerr == nil && (cur.UnitFileHash != model.HashBytes(u.Content) || cur.SubnetDiffers(n)) && users(n.Name) != "":
+			case cur.UnitFile != "" && rerr == nil && (cur.UnitFileHash != model.HashBytes(u.Content) || planner.SubnetDiffers(cur, n)) && users(n.Name) != "":
 				hold(n.Name, mustRecreate+users(n.Name))
 			case cur.UnitFile != "" && cur.Exists && cur.RecreateFailed != "":
 				// The same recreate again would stop what runs on it again. A network that is gone is created.
@@ -337,7 +340,9 @@ func refuseConflicts(desired *model.DesiredState, actual model.ActualState, rend
 			for _, app := range desired.Applications {
 				// One with no runnable version is updated on the network as it is: that clears its hold.
 				if slices.Contains(app.Networks, n.Name) && (cur.UnitFile == "" || !unrunnable(app.Name)) {
-					changed = changed || refused[app.Name] == nil
+					if refused[app.Name] == nil {
+						changed, waits[app.Name] = true, n.Name
+					}
 					refused[app.Name] = errors.Join(refused[app.Name], held[n.Name])
 				}
 			}
@@ -414,8 +419,8 @@ func heldError(network, why string) error {
 	return fmt.Errorf("network %q is held: %s", network, why)
 }
 
-func refusedUse(apps []string) string {
-	return fmt.Sprintf("refused or foreign application %s uses it, so podcd waits until it leaves", strings.Join(apps, ", "))
+func waitsFor(app, network string) string {
+	return fmt.Sprintf("application %q on it waits for network %q, which is held", app, network)
 }
 
 func subnetKept(n model.Network, by, consumers string) string {
@@ -728,7 +733,7 @@ func (e *Engine) apply(ctx context.Context, plan model.Plan, desired model.Desir
 	var retries, dropped, pending []error // pending: network changes that failed, and what waits for them
 	recovering, failedNets, lostNets := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	waiting := map[string]bool{} // applications whose update waits for a network: they stay on the networks they are on
-	stopped := map[string]bool{} // networks a recreate took down, whether or not it failed
+	stopped := map[string]bool{} // networks a recreate was tried on, whether or not it failed: it may have taken them down
 	restarted := map[string]bool{}
 	defer func() { retried = errors.Join(append(retries, dropped...)...) }()
 
@@ -791,10 +796,13 @@ func (e *Engine) apply(ctx context.Context, plan model.Plan, desired model.Desir
 			}
 			err := e.applyNetwork(ctx, action)
 			var held *runtime.NetworkHeldError
-			if errors.As(err, &held) && ctx.Err() == nil {
+			if errors.As(err, &held) {
 				why := mustRecreate + held.Why()
 				if action.Type == model.ActionDelete {
 					why = gitDropped + held.Why()
+				}
+				if held.Err != nil {
+					why += "; podcd tries again on the next pass"
 				}
 				late.attached(action.App, held.Containers)
 				late.hold(action.App, why)
@@ -1002,7 +1010,12 @@ func (e *Engine) applyNetwork(ctx context.Context, action model.Action) error {
 		if err := e.rt.RemoveNetwork(ctx, action.App); err != nil {
 			return fmt.Errorf("removing network %s: %w", action.App, err)
 		}
-	case model.ActionCreate, model.ActionUpdate, model.ActionRestart:
+	case model.ActionRestart: // Git's version already, down or gone: there is no recreate to hold
+		e.log.Info("starting network", "network", action.App, "reason", action.Reason)
+		if err := e.rt.StartNetwork(ctx, *action.Network); err != nil {
+			return fmt.Errorf("starting network %s: %w", action.App, err)
+		}
+	case model.ActionCreate, model.ActionUpdate:
 		e.log.Info(string(action.Type)+" network", "network", action.App, "reason", action.Reason)
 		for _, d := range action.Details {
 			e.log.Debug("change", "network", action.App, "detail", d)

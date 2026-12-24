@@ -999,7 +999,7 @@ func (r *Runtime) ApplyNetwork(ctx context.Context, net model.Network) (err erro
 	recreate := readErr == nil
 	if recreate {
 		// A container attached since the pass inspected the host holds a recreate: nothing is written or stopped.
-		if _, err := runtime.RecheckNetwork(ctx, r, net.Name); err != nil {
+		if err := runtime.RecheckNetwork(ctx, r, net.Name); err != nil {
 			return err
 		}
 	}
@@ -1035,6 +1035,21 @@ func (r *Runtime) ApplyNetwork(ctx context.Context, net model.Network) (err erro
 		if _, err := r.dockerRun(ctx, "network", "rm", net.Name); err != nil {
 			return fmt.Errorf("removing network %s so it can be recreated: %w", net.Name, err)
 		}
+	}
+	if _, err := r.dockerRun(ctx, createNetworkArgs(net)...); err != nil {
+		return fmt.Errorf("creating network %s: %w", net.Name, err)
+	}
+	return nil
+}
+
+// StartNetwork creates the network if docker lost it, and leaves one that exists alone.
+func (r *Runtime) StartNetwork(ctx context.Context, net model.Network) error {
+	existing, err := r.listNetworks(ctx)
+	if err != nil {
+		return err
+	}
+	if _, exists := existing[net.Name]; exists {
+		return nil
 	}
 	if _, err := r.dockerRun(ctx, createNetworkArgs(net)...); err != nil {
 		return fmt.Errorf("creating network %s: %w", net.Name, err)
@@ -1127,7 +1142,7 @@ func createNetworkArgs(net model.Network) []string {
 // on it, never forcing, and deletes its record. The record stays until the network is gone: a removal that fails is
 // tried again.
 func (r *Runtime) RemoveNetwork(ctx context.Context, network string) error {
-	if _, err := runtime.RecheckNetwork(ctx, r, network); err != nil {
+	if err := runtime.RecheckNetwork(ctx, r, network); err != nil {
 		return err
 	}
 	existing, err := r.listNetworks(ctx)

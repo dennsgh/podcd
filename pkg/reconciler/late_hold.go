@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"maps"
 	"slices"
+	"strings"
 
 	"github.com/podcd/podcd/pkg/model"
 	"github.com/podcd/podcd/pkg/planner"
@@ -17,14 +18,15 @@ import (
 type lateHolds struct {
 	desired  model.DesiredState
 	actual   model.ActualState
-	planned  []model.Action   // the network changes the pass has not started
-	networks map[string]error // why each network is held
-	apps     map[string]error // why each application of Git on one waits
+	planned  []model.Action    // the network changes the pass has not started
+	networks map[string]error  // why each network is held
+	apps     map[string]error  // why each application of Git on one waits
+	waits    map[string]string // the first held network it waits for
 	log      *slog.Logger
 }
 
 func newLateHolds(desired model.DesiredState, actual model.ActualState, plan model.Plan, log *slog.Logger) *lateHolds {
-	l := &lateHolds{desired: desired, actual: actual, networks: map[string]error{}, apps: map[string]error{}, log: log}
+	l := &lateHolds{desired: desired, actual: actual, networks: map[string]error{}, apps: map[string]error{}, waits: map[string]string{}, log: log}
 	for _, a := range plan.Actions {
 		if a.Kind == model.KindNetwork && a.Type != model.ActionNoOp {
 			l.planned = append(l.planned, a)
@@ -38,8 +40,11 @@ func (l *lateHolds) start(network string) {
 	l.planned = slices.DeleteFunc(l.planned, func(a model.Action) bool { return a.App == network })
 }
 
-// attached records the containers the runtime found on a network.
+// attached records the containers the runtime found on a network, if any.
 func (l *lateHolds) attached(network string, containers []string) {
+	if len(containers) == 0 {
+		return
+	}
 	if l.actual.Networks == nil {
 		l.actual.Networks = map[string]model.ActualNetwork{}
 	}
@@ -55,7 +60,11 @@ func (l *lateHolds) follows(a model.Action) string {
 		return ""
 	}
 	if apps := planner.Users(a.App, l.actual, l.apps); a.Type == model.ActionUpdate && len(apps) > 0 {
-		return mustRecreate + refusedUse(apps)
+		why := make([]string, 0, len(apps))
+		for _, app := range apps {
+			why = append(why, waitsFor(app, l.waits[app]))
+		}
+		return mustRecreate + strings.Join(why, "; ")
 	}
 	for _, m := range slices.Sorted(maps.Keys(l.networks)) {
 		wanted := slices.ContainsFunc(l.desired.Networks, func(n model.Network) bool { return n.Name == m })
@@ -90,6 +99,9 @@ func (l *lateHolds) add(network, why string) {
 	l.networks[network] = heldError(network, why)
 	for _, app := range l.desired.Applications {
 		if slices.Contains(app.Networks, network) {
+			if l.waits[app.Name] == "" {
+				l.waits[app.Name] = network
+			}
 			l.apps[app.Name] = errors.Join(l.apps[app.Name], l.networks[network])
 		}
 	}
