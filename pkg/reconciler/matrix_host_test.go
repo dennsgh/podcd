@@ -40,6 +40,7 @@ type mxHost struct {
 	calls      []string     // this pass's runtime calls, for the pass log
 	probed     []string     // this pass's health probes
 	applies    []mxApplyRec // this pass's applies
+	heldNets   []string     // the networks the runtime held this pass
 	netStops   []mxStop     // this pass's stops by a network operation: nothing planned them for the app itself
 	violations []string     // what the host saw that breaks an invariant
 }
@@ -545,6 +546,15 @@ func (h *mxHost) attach(network string) {
 	}
 }
 
+// recheck is runtime.RecheckNetwork, and records the network it holds.
+func (h *mxHost) recheck(ctx context.Context, network string) error {
+	err := runtime.RecheckNetwork(ctx, h, network)
+	if held := (*runtime.NetworkHeldError)(nil); errors.As(err, &held) {
+		h.heldNets = append(h.heldNets, network)
+	}
+	return err
+}
+
 func (h *mxHost) ApplyNetwork(ctx context.Context, net model.Network) error {
 	h.calls = append(h.calls, "apply network "+net.Name)
 	u, err := h.rend.RenderNetwork(net)
@@ -565,7 +575,7 @@ func (h *mxHost) ApplyNetwork(ctx context.Context, net model.Network) error {
 	}
 	recreate, old := n.unit != nil, n.unit
 	if recreate { // before anything is written, as both runtimes do
-		if err := runtime.RecheckNetwork(ctx, h, net.Name); err != nil {
+		if err := h.recheck(ctx, net.Name); err != nil {
 			return err
 		}
 	}
@@ -639,7 +649,7 @@ func (h *mxHost) RemoveNetwork(ctx context.Context, name string) error {
 	if h.onNet != nil {
 		h.onNet(name)
 	}
-	if err := runtime.RecheckNetwork(ctx, h, name); err != nil {
+	if err := h.recheck(ctx, name); err != nil {
 		return err
 	}
 	for _, app := range h.runningOn(name) {

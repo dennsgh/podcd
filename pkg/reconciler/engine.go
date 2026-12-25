@@ -758,9 +758,10 @@ func (e *Engine) apply(ctx context.Context, plan model.Plan, desired model.Desir
 			}
 			if late.apps[action.App] != nil {
 				// One another network's recreate stopped, with no restart planned, is brought back by its update alone:
-				// it joins the held network as it is.
-				down := func(n string) bool { return planner.UsedBy(n, late.actual, map[string]bool{action.App: true}) }
-				if restarted[action.App] || !slices.ContainsFunc(slices.Collect(maps.Keys(stopped)), down) {
+				// it joins the held network as it is. One that was down before the pass waits: no recreate stopped it.
+				down := slices.Contains([]model.UnitState{model.UnitInactive, model.UnitFailed, model.UnitMissing}, late.actual.Apps[action.App].UnitState)
+				on := func(n string) bool { return planner.UsedBy(n, late.actual, map[string]bool{action.App: true}) }
+				if down || restarted[action.App] || !slices.ContainsFunc(slices.Collect(maps.Keys(stopped)), on) {
 					waiting[action.App] = true
 					continue
 				}

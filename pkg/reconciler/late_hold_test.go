@@ -182,6 +182,22 @@ func TestALateHoldUnderAnApplicationOnTwoNetworks(t *testing.T) {
 			}
 		})
 	}
+	for _, rt := range mxRuntimes {
+		t.Run(rt+"/an application that was down waits", func(t *testing.T) { // extra's recreate did not stop it
+			for host, on := range map[string]string{"from the start": "", "late": "front"} {
+				r := run(t, rt, on)
+				api, unit := r.h.apps["api"], string(r.h.apps["api"].unit)
+				api.ctr = nil
+				if on == "" {
+					r.h.attach("front")
+				}
+				r.pass("reconcile")
+				if api.ctr != nil || string(api.unit) != unit || !strings.Contains(r.lastErr, `application "api": network "front" is held: `) || len(r.violations) > 0 {
+					t.Fatalf("attached %s: want api left as it is, for front is held, got calls %v, error %s, %v", host, r.h.calls, r.lastErr, r.violations)
+				}
+			}
+		})
+	}
 	t.Run("podman/an interrupted update under a recreated network still runs", func(t *testing.T) {
 		r := run(t, "podman", "front")
 		a := r.h.apps["api"] // killed after the new version started, before its marker went
@@ -260,6 +276,32 @@ func TestInvariant10AllowsOnlyAStopFromBeforeTheHold(t *testing.T) {
 			r := &mxRun{h: newMxHost(false), lastPlan: model.Plan{Actions: []model.Action{{Kind: model.KindNetwork, App: "front", Reason: tc.plan}}}}
 			r.h.calls, r.h.netStops = tc.calls, []mxStop{{app: "api", op: tc.op, nets: []string{"extra", "front"}}}
 			r.checkHeld(held)
+			if (len(r.violations) == 0) != tc.allow {
+				t.Fatalf("want allowed %v, got %v", tc.allow, r.violations)
+			}
+		})
+	}
+}
+
+// The matrix's invariant 10 on what the pass error says of a hold.
+func TestInvariant10ReadsThePassError(t *testing.T) {
+	const front = `network "front" is held: why`
+	for name, tc := range map[string]struct {
+		calls []string
+		held  []string
+		err   string
+		allow bool
+	}{
+		"a hold it reports":                           {held: []string{"front"}, err: front, allow: true},
+		"a hold it does not report":                   {held: []string{"front"}, err: `network "back" is held: why`},
+		"an application that waits is applied":        {calls: []string{"apply network front", "apply api 1234"}, err: `application "api": ` + front},
+		"another application is applied":              {calls: []string{"apply network front", "apply web 1234"}, err: `application "api": ` + front, allow: true},
+		"a version on disk is restarted, not applied": {calls: []string{"restart api"}, err: `application "api": ` + front, allow: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := &mxRun{h: newMxHost(false)}
+			r.h.calls, r.h.heldNets = tc.calls, tc.held
+			r.checkHoldsReported(tc.err)
 			if (len(r.violations) == 0) != tc.allow {
 				t.Fatalf("want allowed %v, got %v", tc.allow, r.violations)
 			}

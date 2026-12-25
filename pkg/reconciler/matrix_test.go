@@ -489,7 +489,7 @@ func (r *mxRun) pass(op string) {
 	marked := r.h.apps["api"] != nil && r.h.apps["api"].marker != nil
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	r.h.cancel, r.h.calls, r.h.applies, r.h.probed, r.h.netStops = cancel, nil, nil, nil, nil
+	r.h.cancel, r.h.calls, r.h.applies, r.h.probed, r.h.netStops, r.h.heldNets = cancel, nil, nil, nil, nil, nil
 	var err error
 	if op != "reconcile" {
 		var res RemoveResult
@@ -517,6 +517,9 @@ func (r *mxRun) pass(op string) {
 	r.log = append(r.log, fmt.Sprintf("pass %d %s (+%s): calls %v\n    error: %s\n    host: %s", len(r.log), op, r.clock, r.h.calls, errText, r.h.snapshot()))
 	r.checkHost()
 	r.checkHeld(errText)
+	if op == "reconcile" {
+		r.checkHoldsReported(errText)
+	}
 	r.checkDropped(marked)
 	r.checkExtraneous()
 	r.checkRollbacks()
@@ -555,8 +558,22 @@ func (r *mxRun) checkHeld(errText string) {
 				r.violate("inv10: network %s is held, but %s stopped %s on it", n, st.op, st.app)
 			}
 		}
-		if strings.Contains(errText, `network "`+strings.TrimPrefix(strings.TrimPrefix(st.op, "apply network "), "remove network ")+`" stays pending`) {
+		if _, network, _ := strings.Cut(st.op, " network "); strings.Contains(errText, `network "`+network+`" stays pending`) {
 			r.violate("inv10: %s stopped %s, then failed", st.op, st.app)
+		}
+	}
+}
+
+// inv10: the pass error reports every hold the runtime made, and an application it says waits for one is not applied.
+func (r *mxRun) checkHoldsReported(errText string) {
+	for _, n := range r.h.heldNets {
+		if !strings.Contains(errText, `network "`+n+`" is held: `) {
+			r.violate("inv10: the runtime held network %s, and the pass error does not say so", n)
+		}
+	}
+	for _, m := range regexp.MustCompile(`application "(\w+)": network "\w+" is held: `).FindAllStringSubmatch(errText, -1) {
+		if slices.ContainsFunc(r.h.calls, func(c string) bool { return strings.HasPrefix(c, "apply "+m[1]+" ") }) {
+			r.violate("inv10: %s waits for a held network, and is applied all the same", m[1])
 		}
 	}
 }
