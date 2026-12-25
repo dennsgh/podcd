@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/podcd/podcd/pkg/config"
 	"github.com/podcd/podcd/pkg/reconciler"
@@ -149,13 +150,14 @@ func (h *beforeNetwork) Handle(_ context.Context, r slog.Record) error {
 func lateAttach(t *testing.T, rt lateRuntime) {
 	ctx := context.Background()
 
-	// The runtime podcd calls: the real one, except that ps fails once while the file unreadable exists.
+	// The runtime podcd calls: the real one, except that the listing of every container (podcd's own is filtered by
+	// label) fails once while the file unreadable exists. That listing says what is attached to a network.
 	bin, unreadable := t.TempDir(), filepath.Join(t.TempDir(), "unreadable")
 	path, err := exec.LookPath(rt.bin)
 	if err != nil {
 		t.Fatal(err)
 	}
-	write(t, filepath.Join(bin, rt.bin), fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = ps ] && rm '%s' 2>/dev/null; then echo 'injected: cannot connect' >&2; exit 125; fi\nexec '%s' \"$@\"\n", unreadable, path))
+	write(t, filepath.Join(bin, rt.bin), fmt.Sprintf("#!/bin/sh\ncase \"$*\" in\n*label=*) ;;\nps*) if rm '%s' 2>/dev/null; then echo 'injected: cannot connect' >&2; exit 125; fi ;;\nesac\nexec '%s' \"$@\"\n", unreadable, path))
 	if err := os.Chmod(filepath.Join(bin, rt.bin), 0o700); err != nil { //nolint:gosec // a script this test runs
 		t.Fatal(err)
 	}
@@ -256,6 +258,24 @@ func lateAttach(t *testing.T, rt lateRuntime) {
 		}
 		pass("service up", "")
 		detach()
+
+		// The network is gone, removed by hand with what ran on it, and its service still counts as started. podcd
+		// creates it again and brings its applications back.
+		runCmd(t, rt.bin, "network", "rm", "--force", lateFirst)
+		res, err := engine.Reconcile(ctx, reconciler.Options{})
+		if !strings.Contains(appliedSummary(res), "restart network "+lateFirst) || !rt.networkExists(lateFirst) {
+			t.Fatalf("network gone: want it created again, got %q, error: %v", appliedSummary(res), err)
+		}
+		// systemd may still be stopping the applications' units while the first pass runs.
+		for range 5 {
+			if res, err = engine.Reconcile(ctx, reconciler.Options{}); err == nil && len(res.Applied) == 0 {
+				break
+			}
+			time.Sleep(2 * time.Second)
+		}
+		if got := rt.containers(t, lateOne) + rt.containers(t, lateTwo); err != nil || strings.Contains(got, "running=false") {
+			t.Fatalf("network gone: want both applications running again, got error %v\n%s", err, got)
+		}
 	}
 
 	// 3. podcd cannot read the host right before a recreate: the same, and the next pass goes on.
@@ -263,7 +283,7 @@ func lateAttach(t *testing.T, rt lateRuntime) {
 	subnets("10.94.4.0/24", "10.94.2.0/24")
 	gitCommit(t, repoDir, "move the first network again")
 	hook.do[lateFirst] = func() { write(t, unreadable, "") }
-	pass("unreadable host", "", fmt.Sprintf("network %q is held: it must be recreated, but podcd could not verify which containers are attached to it (", lateFirst), "podcd tries again on the next pass")
+	pass("unreadable host", "", fmt.Sprintf("network %q is held: it must be recreated, but podcd could not verify which containers are attached to it (listing the containers on each network: ", lateFirst), "injected: cannot connect", "podcd tries again on the next pass")
 	untouched("unreadable host")
 	pass("readable host", recreated)
 
