@@ -54,6 +54,14 @@ func TestLateAttachEndToEnd(t *testing.T) {
 	lateAttach(t, lateRuntime{
 		bin: "podman", cfg: cfg, unitDir: unitDir, digest: digest,
 		appFilter: "pod=", subnet: "{{(index .Subnets 0).Subnet}}",
+		// Only the network's own service: a plain stop takes the pods that require it down too.
+		deactivate: func(network string) {
+			service := renderer.NetworkServiceName(network)
+			runCmd(t, "systemctl", "--user", "stop", "--job-mode=ignore-dependencies", service)
+			if out, _ := exec.Command("systemctl", "--user", "is-active", service).Output(); strings.TrimSpace(string(out)) != "inactive" {
+				t.Fatalf("%s should be inactive, is %q", service, out)
+			}
+		},
 	})
 }
 
@@ -79,9 +87,10 @@ func TestDockerLateAttachEndToEnd(t *testing.T) {
 type lateRuntime struct {
 	bin, digest string
 	cfg         config.AgentConfig
-	unitDir     string // where the runtime keeps a network's unit
-	appFilter   string // the ps filter for an application's containers, up to its name
-	subnet      string // the network inspect format for the subnet
+	unitDir     string               // where the runtime keeps a network's unit
+	appFilter   string               // the ps filter for an application's containers, up to its name
+	subnet      string               // the network inspect format for the subnet
+	deactivate  func(network string) // stops the network's service and leaves the network; nil on docker, which has none
 }
 
 // containers identifies what runs for an application: a container podcd stopped has another ID or start time after.
@@ -223,6 +232,30 @@ func lateAttach(t *testing.T, rt lateRuntime) {
 	pass("detached", recreated)
 	if got := rt.subnetOf(t, lateFirst); got != "10.94.3.0/24" {
 		t.Fatalf("detached: want the new subnet, got %s", got)
+	}
+
+	// podman: the network exists and its service is down, with podcd's containers and a foreign one on it. podcd starts
+	// the service. The network and every container on it are the same after.
+	if rt.deactivate != nil {
+		runCmd(t, rt.bin, "run", "--detach", "--name", lateStray, "--network", lateFirst, rt.digest)
+		state := func() string {
+			return runCmdOut(t, rt.bin, "network", "inspect", lateFirst, "--format", "{{.ID}} {{.Created}}") +
+				runCmdOut(t, rt.bin, "inspect", lateStray, "--format", "{{.Id}} {{.State.StartedAt}} running={{.State.Running}} {{json .NetworkSettings.Networks}}")
+		}
+		before, unit = rt.containers(t, lateOne)+rt.containers(t, lateTwo), rt.unit(t, lateFirst)
+		network := state()
+		rt.deactivate(lateFirst)
+		untouched("service down")
+		pass("service down", "restart network "+lateFirst)
+		untouched("service started")
+		if got := state(); got != network {
+			t.Fatalf("service started: want the network and the foreign container unchanged, had\n%s\ngot\n%s", network, got)
+		}
+		if out := strings.TrimSpace(runCmdOut(t, "systemctl", "--user", "is-active", renderer.NetworkServiceName(lateFirst))); out != "active" {
+			t.Fatalf("service started: want it active, is %q", out)
+		}
+		pass("service up", "")
+		detach()
 	}
 
 	// 3. podcd cannot read the host right before a recreate: the same, and the next pass goes on.
