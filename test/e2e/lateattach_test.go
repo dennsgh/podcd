@@ -29,7 +29,13 @@ const (
 	lateStray = "podcd-e2e-late-stray" // the container that is not podcd's
 )
 
-func TestLateAttachEndToEnd(t *testing.T) {
+func TestLateAttachEndToEnd(t *testing.T) { lateAttach(t, podmanLate(t)) }
+
+func TestDockerLateAttachEndToEnd(t *testing.T) { lateAttach(t, dockerLate(t)) }
+
+// podmanLate is this user's podman, and removes the applications and networks of these tests at the end.
+func podmanLate(t *testing.T) lateRuntime {
+	t.Helper()
 	if os.Getenv("PODCD_E2E") != "1" {
 		t.Skip("set PODCD_E2E=1 to run the end-to-end test (it starts real containers)")
 	}
@@ -52,7 +58,7 @@ func TestLateAttachEndToEnd(t *testing.T) {
 	cfg := config.DefaultAgentConfig()
 	cfg.StateDir = t.TempDir()
 	cfg.UnitDir = unitDir
-	lateAttach(t, lateRuntime{
+	return lateRuntime{
 		bin: "podman", cfg: cfg, unitDir: unitDir, digest: digest,
 		appFilter: "pod=", subnet: "{{(index .Subnets 0).Subnet}}",
 		// Only the network's own service: a plain stop takes the pods that require it down too.
@@ -63,10 +69,12 @@ func TestLateAttachEndToEnd(t *testing.T) {
 				t.Fatalf("%s should be inactive, is %q", service, out)
 			}
 		},
-	})
+	}
 }
 
-func TestDockerLateAttachEndToEnd(t *testing.T) {
+// dockerLate is the same on docker.
+func dockerLate(t *testing.T) lateRuntime {
+	t.Helper()
 	requireDocker(t)
 	digest := dockerImageDigest(t)
 	t.Cleanup(func() {
@@ -78,10 +86,10 @@ func TestDockerLateAttachEndToEnd(t *testing.T) {
 	cfg.StateDir = dockerStateDir(t)
 	cfg.UnitDir = t.TempDir()
 	cfg.Path = "(test)"
-	lateAttach(t, lateRuntime{
+	return lateRuntime{
 		bin: "docker", cfg: cfg, unitDir: filepath.Join(cfg.StateDir, "docker"), digest: digest,
 		appFilter: "label=" + config.LabelApp + "=", subnet: "{{(index .IPAM.Config 0).Subnet}}",
-	})
+	}
 }
 
 // lateRuntime is what differs between podman and docker.
@@ -124,20 +132,20 @@ func (rt lateRuntime) unit(t *testing.T, network string) string {
 	return string(b)
 }
 
-// beforeNetwork runs a function once, right before podcd changes a network. podcd logs the change after it inspected
-// the host and before it calls the runtime, which checks the network again.
-type beforeNetwork struct{ do map[string]func() }
+// beforeChange runs a function once, right before podcd changes a network or restarts an application, by its name.
+// podcd logs the change after it inspected the host and before it calls the runtime, which checks a network again.
+type beforeChange struct{ do map[string]func() }
 
-func (h *beforeNetwork) Enabled(context.Context, slog.Level) bool { return true }
-func (h *beforeNetwork) WithAttrs([]slog.Attr) slog.Handler       { return h }
-func (h *beforeNetwork) WithGroup(string) slog.Handler            { return h }
+func (h *beforeChange) Enabled(context.Context, slog.Level) bool { return true }
+func (h *beforeChange) WithAttrs([]slog.Attr) slog.Handler       { return h }
+func (h *beforeChange) WithGroup(string) slog.Handler            { return h }
 
-func (h *beforeNetwork) Handle(_ context.Context, r slog.Record) error {
-	if r.Message != "update network" && r.Message != "removing network" {
+func (h *beforeChange) Handle(_ context.Context, r slog.Record) error {
+	if !slices.Contains([]string{"update network", "removing network", "restarting application"}, r.Message) {
 		return nil
 	}
 	r.Attrs(func(a slog.Attr) bool {
-		if name := a.Value.String(); a.Key == "network" && h.do[name] != nil {
+		if name := a.Value.String(); (a.Key == "network" || a.Key == "app") && h.do[name] != nil {
 			do := h.do[name]
 			delete(h.do, name)
 			do()
@@ -173,7 +181,7 @@ func lateAttach(t *testing.T, rt lateRuntime) {
 	cfg := rt.cfg
 	cfg.Host = lateHost
 	cfg.Repository.Name, cfg.Repository.URL, cfg.Repository.Revision = "infra", repoDir, "main"
-	hook := &beforeNetwork{do: map[string]func(){}}
+	hook := &beforeChange{do: map[string]func(){}}
 	engine, err := reconciler.NewEngine(cfg, slog.New(hook))
 	if err != nil {
 		t.Fatal(err)
