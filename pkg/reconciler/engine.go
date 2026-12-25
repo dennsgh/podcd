@@ -742,7 +742,7 @@ func (e *Engine) apply(ctx context.Context, plan model.Plan, desired model.Desir
 			dropped = append(dropped, failedRestarts[app])
 		}
 		retried = errors.Join(append(retries, dropped...)...)
-		err = errors.Join(append(pending, err)...)
+		err = errors.Join(append([]error{err}, pending...)...) // what ended the pass first
 	}()
 
 	for _, action := range plan.Actions {
@@ -905,8 +905,8 @@ func (e *Engine) apply(ctx context.Context, plan model.Plan, desired model.Desir
 					return applied, nil, err
 				}
 				e.log.Error("could not restart application", "app", action.App, "error", err)
-				if action.Application == nil || errors.Is(err, runtime.ErrRecovery) {
-					recovering[action.App] = errors.Is(err, runtime.ErrRecovery)
+				if errors.Is(err, runtime.ErrRecovery) {
+					recovering[action.App] = true
 				}
 				failedRestarts[action.App] = err
 				continue // the others go on

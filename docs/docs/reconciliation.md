@@ -62,7 +62,7 @@ podcd recognizes its own network via its `.network` unit in `unitDir` (docker: i
 | delete fails | as the failed command left it | not reached this pass | fails |
 | retry of a degraded application fails | stays degraded; one more try counted | reconciled | fails |
 | restore from an update marker fails | as the interrupted update left it (usually stopped); marker kept, tried again next pass | reconciled | fails |
-| restart fails | as the failed restart left it; if Git has another version, podcd applies it in the same pass | reconciled | fails, unless Git's version then runs |
+| restart fails | as the failed restart left it; if Git has another version, podcd applies it in the same pass, unless it is degraded or waits for a network | reconciled | fails, unless Git's version then runs |
 | network change fails | applications joining that network keep their current version | applications the recreate stopped restart on the version on disk, or stay down if the previous network is lost; the rest are reconciled | fails |
 | unhealthy after the pass | stays on the new version, unhealthy | reconciled | fails |
 

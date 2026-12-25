@@ -635,8 +635,8 @@ func (r *mxRun) checkRestarted(ranBefore map[string]string) {
 		a := r.h.apps[name]
 		if a == nil || a.ctr != nil && a.ctr.state != "exited" || slices.ContainsFunc(r.h.applies, func(ap mxApplyRec) bool {
 			return ap.app == name && ap.err != nil && (ap.ranBefore != "" || strings.Contains(ap.err.Error(), "restoring the previous version"))
-		}) || strings.Contains(r.lastErr, "restarting "+name+": ") {
-			continue // gone with Git, its own failed update, which inv3 judges, or its own failed restart, which the error names
+		}) || r.h.broken[ranBefore[name]] && strings.Contains(r.lastErr, "restarting "+name+": ") {
+			continue // gone with Git, its own failed update, which inv3 judges, or a version that does not start again, which the error names
 		}
 		cause := "an action of this pass"
 		for _, call := range r.h.calls {

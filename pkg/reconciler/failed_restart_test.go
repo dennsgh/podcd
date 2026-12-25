@@ -76,8 +76,11 @@ func TestAnErrorThatEndsThePassKeepsTheFailedNetworkChanges(t *testing.T) {
 				r.h.outcome[web.SpecHash()] = "rolled-back"
 				r.h.failCreates = creates
 				r.pass("reconcile")
+				if !strings.HasPrefix(r.lastErr, "applying web: ") { // podcd status shows the first line
+					t.Fatalf("want what ended the pass first, got %s", r.lastErr)
+				}
 				st, _ := r.store.Load()
-				for _, w := range append(want, "applying web: ") {
+				for _, w := range want {
 					if !strings.Contains(r.lastErr, w) || st.LastFailure == nil || !strings.Contains(st.LastFailure.Error, w) {
 						t.Fatalf("want %q in the error, got %s\n%v", w, r.lastErr, r.h.calls)
 					}

@@ -89,10 +89,12 @@ spec:
 	gitCommit(t, repoDir, "move the network")
 	var taken net.Listener
 	hook.do[lateOne] = func() {
-		if taken, err = net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", takenPort)); err != nil {
+		l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", takenPort))
+		if err != nil {
 			t.Fatalf("taking the port: %v", err)
 		}
-		t.Cleanup(func() { _ = taken.Close() })
+		t.Cleanup(func() { _ = l.Close() })
+		taken = l
 	}
 	res, err := engine.Reconcile(ctx, reconciler.Options{})
 	if taken == nil || err == nil || !strings.Contains(err.Error(), "restarting "+lateOne+": ") || strings.Contains(err.Error(), lateTwo) {

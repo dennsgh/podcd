@@ -65,9 +65,10 @@ Container labels alone don't count: they don't say which agent created the conta
 ## Passes, updates and retries
 
 - Only one pass runs at a time. A file lock keeps the agent loop and `podcd reconcile` from overlapping.
-- podcd logs destructive actions before it runs them. The first failure stops the pass. podcd records the failure, along with what the pass refused or held. Three kinds of failure don't stop the pass:
+- podcd logs destructive actions before it runs them. The first failure stops the pass. podcd records the failure, along with what the pass refused or held. These failures don't stop the pass:
+  - A failed retry of a degraded application.
   - A failed recovery of an interrupted update. podcd does nothing more for that application in this pass; the others go on.
-  - A failed restart. The others go on. If Git has another version of the application, podcd applies it in the same pass.
+  - A failed restart. The others go on. If Git has another version of the application, podcd applies it in the same pass, unless that version is degraded or waits for a network.
   - A failed network change. The change stays pending. The applications joining that network keep their version; the others go on. If a recreate fails, podcd restores the previous network. It tries the recreate again only after `degradedRetryInterval`, on a change in Git, or on `podcd reconcile`.
 - An update stops the old version, then starts the new one. This means a brief downtime, since both versions may need the same host port.
 
