@@ -1,8 +1,8 @@
 package reconciler
 
 import (
-	"cmp"
 	"errors"
+	"fmt"
 	"log/slog"
 	"maps"
 	"slices"
@@ -69,7 +69,11 @@ func (l *lateHolds) follows(a model.Action) string {
 	for _, m := range slices.Sorted(maps.Keys(l.networks)) {
 		wanted := slices.ContainsFunc(l.desired.Networks, func(n model.Network) bool { return n.Name == m })
 		if !wanted && a.Network.Subnet != "" && planner.OnDiskSubnet(l.actual.Networks[m].UnitContent) == a.Network.Subnet {
-			return subnetKept(*a.Network, m, cmp.Or(consumers(m, l.actual), "podcd holds it"))
+			if on := consumers(m, l.actual); on != "" {
+				return subnetKept(*a.Network, m, on)
+			}
+			// podcd could not verify what is on it: nothing says that Git must change.
+			return fmt.Sprintf("it needs subnet %s, which network %q still has; podcd tries again on the next pass", a.Network.Subnet, m)
 		}
 	}
 	return ""

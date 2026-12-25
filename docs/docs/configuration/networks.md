@@ -173,14 +173,14 @@ podcd also holds a network with a container on it that no application of this co
 
 podcd checks the network again right before it recreates or removes it. For a container attached since the pass began, it holds the network with the same reason, and the pass goes on:
 
-- podcd does not restart an application whose networks are all held. If podcd recreated another network of an application before it found this one held, that recreate already stopped the application, so podcd restarts it on its current version. That restart is recovery and leaves the held network as it is. An application that was already down waits until the network is no longer held.
-- podcd also holds a network that needs the subnet of a held network Git dropped, and a network still to be recreated that an application waiting for a held network uses (`application "x" on it waits for network "y", which is held`).
-- If podcd cannot read the host at that point, it holds the network too: `podcd could not verify which containers are attached to it (<error>); podcd tries again on the next pass`. This is not a failed recreate: `degradedRetryInterval` does not apply. `podcd prune` and `podcd remove --all` fail for that network and say `run the command again`.
+- podcd does not restart an application when it holds every network it would restart it for. If podcd recreated another network of an application before it found this one held, that recreate already stopped the application, so podcd restarts it on its current version. That restart is recovery and leaves the held network as it is. An application that was already down waits until the network is no longer held.
+- podcd also holds a network that needs the subnet of a held network Git dropped, and says which network still has the subnet. It also holds a network still to be recreated that an application waiting for a held network uses (`application "x" on it waits for network "y", which is held`).
+- If podcd cannot read the host at that point, it holds the network too: `podcd could not verify which containers are attached to it (<error>); podcd tries again on the next pass`. This is not a failed recreate: `degradedRetryInterval` does not apply. `podcd prune` and `podcd remove --all` fail for that network and say `run the command again`. After `podcd teardown --purge-state` on docker, remove the network by hand: podcd has deleted its record.
 
 Limits:
 
 - podcd does not see a container that shares another container's network namespace (`network_mode: container:X`). That container goes down with X.
-- A container attached between that check and the removal makes the runtime refuse it. The applications on the network restart once, and the next pass holds the network.
+- A container attached between that check and the removal makes the runtime refuse it. After a refused recreate, the applications on the network restart once. The next pass holds the network.
 
 If the runtime refuses a recreate, the change stays pending. The pass fails with `network ... stays pending`, and the applications joining the network keep their version (`application ... waits for network ...`).
 

@@ -125,7 +125,7 @@ Kept:
 
 A network that has Git's version but is missing or whose service is down is not recreated: podcd starts it, and no container holds that.
 
-podcd checks the attached containers when the pass begins, and again right before it recreates or removes a network. A container attached in between holds the network with the same reason. One attached after the second check makes the runtime refuse the operation: the applications on the network restart once, and the next pass holds it.
+podcd checks the attached containers when the pass begins, and again right before it recreates or removes a network. A container attached in between holds the network with the same reason. One attached after the second check makes the runtime refuse the operation. After a refused recreate, the applications on the network restart once. The next pass holds the network.
 
 If a recreate fails, podcd restores the previous network and restarts what ran on it. If the previous network can't be restored, podcd starts nothing on it and the pass reports which applications are down; the next pass creates the network again.
 

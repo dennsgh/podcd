@@ -754,18 +754,17 @@ func (e *Engine) apply(ctx context.Context, plan model.Plan, desired model.Desir
 			if i := slices.IndexFunc(a.ManagedNetworks, func(n string) bool { return failedNets[n] }); i >= 0 {
 				pending = append(pending, fmt.Errorf("application %q waits for network %q", action.App, a.ManagedNetworks[i]))
 				waiting[action.App] = true
-				continue
 			}
-			if late.apps[action.App] != nil {
-				// One another network's recreate stopped, with no restart planned, is brought back by its update alone:
-				// it joins the held network as it is. One that was down before the pass waits: no recreate stopped it.
+			if waiting[action.App] || late.apps[action.App] != nil {
+				waiting[action.App] = true
+				// One a recreate stopped, with no restart planned (its last update was cut short), comes back as it was,
+				// not on Git's version. One that was down before the pass stays down: no recreate stopped it.
 				down := slices.Contains([]model.UnitState{model.UnitInactive, model.UnitFailed, model.UnitMissing}, late.actual.Apps[action.App].UnitState)
-				on := func(n string) bool { return planner.UsedBy(n, late.actual, map[string]bool{action.App: true}) }
-				if down || restarted[action.App] || !slices.ContainsFunc(slices.Collect(maps.Keys(stopped)), on) {
-					waiting[action.App] = true
+				nets := slices.DeleteFunc(slices.Sorted(maps.Keys(stopped)), func(n string) bool { return !planner.UsedBy(n, late.actual, map[string]bool{action.App: true}) })
+				if down || restarted[action.App] || len(nets) == 0 {
 					continue
 				}
-				delete(late.apps, action.App)
+				action.Type, action.Reason, action.Details = model.ActionRestart, "network "+strings.Join(nets, ", ")+" is recreated", nil
 			}
 		}
 		// Nothing is started on a network that is gone. The reason is the planner's, for a restart after a recreate.
@@ -773,6 +772,7 @@ func (e *Engine) apply(ctx context.Context, plan model.Plan, desired model.Desir
 		if reason, ok := strings.CutPrefix(action.Reason, "network "); ok && action.Type == model.ActionRestart && action.Kind != model.KindNetwork {
 			nets := strings.Split(strings.TrimSuffix(reason, " is recreated"), ", ")
 			if slices.ContainsFunc(nets, func(n string) bool { return lostNets[n] }) {
+				restarted[action.App] = true // no second try
 				pending = append(pending, fmt.Errorf("application %q is down: a network it runs on is gone. The next pass creates the network again", action.App))
 				continue
 			}
@@ -793,7 +793,7 @@ func (e *Engine) apply(ctx context.Context, plan model.Plan, desired model.Desir
 			}
 			if apps := planner.Users(action.App, late.actual, waiting); action.Type == model.ActionDelete && len(apps) > 0 {
 				e.log.Info("keeping the network: the update that leaves it waits for another network", "network", action.App, "apps", strings.Join(apps, ", "))
-				st.Retained[action.App] = planner.StillUsed(apps) // as the next pass plans it
+				st.Retained[action.App] = planner.StillUsed(apps) // as a pass that finds the hold at its start plans it
 				continue
 			}
 			err := e.applyNetwork(ctx, action)

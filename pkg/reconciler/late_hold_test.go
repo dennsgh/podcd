@@ -161,7 +161,8 @@ func TestALateHoldUnderAnApplicationOnTwoNetworks(t *testing.T) {
 			cache := r.h.apps["cache"].ctr
 			r.pass("reconcile")
 			api := r.h.apps["api"].ctr
-			if !did(r.h, "restart api") || api == nil || api.state != "running" || api.nets["extra"] != r.h.nets["extra"].gen || r.h.nets["extra"].subnet != "10.89.6.0/24" {
+			restarts := len(slices.DeleteFunc(slices.Clone(r.h.calls), func(c string) bool { return c != "restart api" }))
+			if restarts != 1 || api == nil || api.state != "running" || api.nets["extra"] != r.h.nets["extra"].gen || r.h.nets["extra"].subnet != "10.89.6.0/24" {
 				t.Fatalf("want extra recreated and api running on it, got calls %v\n%s", r.h.calls, r.h.snapshot())
 			}
 			// The stop is extra's, before front was tried; the restart recovers from it and is nothing done to front.
@@ -206,7 +207,38 @@ func TestALateHoldUnderAnApplicationOnTwoNetworks(t *testing.T) {
 		if a.ctr == nil || a.ctr.state != "running" || a.marker != nil || len(r.h.netStops) != 1 {
 			t.Fatalf("want api, which the recreate of extra stopped, running again: %v\n%s", r.h.calls, r.h.snapshot())
 		}
+		// On the version it had: Git's waits for front, and the next pass, which sees the container, says the same.
+		first := r.lastErr
+		if r.runsGit("api") || !strings.Contains(first, `application "api": network "front" is held: `) || len(r.violations) > 0 {
+			t.Fatalf("want Git's version of api waiting for front, got calls %v, error %s, %v", r.h.calls, first, r.violations)
+		}
+		if r.pass("reconcile"); r.lastErr != first {
+			t.Fatalf("want the next pass to say the same:\n%s\n%s", first, r.lastErr)
+		}
 	})
+	t.Run("podman/an interrupted update under a network that was restored still runs", func(t *testing.T) {
+		r := run(t, "podman", "")
+		a := r.h.apps["api"]
+		a.marker = &mxMarker{unit: a.unit, manifest: a.manifest, newUnit: []byte("the unit the update writes"), wasRunning: true}
+		r.h.failCreates = 1 // of extra; front is recreated
+		r.pass("reconcile")
+		if a.ctr == nil || a.ctr.state != "running" || r.runsGit("api") || !strings.Contains(r.lastErr, `application "api" waits for network "extra"`) {
+			t.Fatalf("want api running on the version it had, got calls %v, error %s\n%s", r.h.calls, r.lastErr, r.h.snapshot())
+		}
+	})
+	for _, interrupted := range []bool{false, true} { // with a restart planned, and with none
+		t.Run(fmt.Sprintf("podman/an application on a lost network is reported down once, its update interrupted: %v", interrupted), func(t *testing.T) {
+			r := run(t, "podman", "")
+			if a := r.h.apps["api"]; interrupted {
+				a.marker = &mxMarker{unit: a.unit, manifest: a.manifest, newUnit: []byte("the unit the update writes"), wasRunning: true}
+			}
+			r.h.failCreates = 2
+			r.pass("reconcile")
+			if did(r.h, "restart api") || strings.Count(r.lastErr, `application "api" is down`) != 1 {
+				t.Fatalf("want api reported down once, got calls %v, error %s", r.h.calls, r.lastErr)
+			}
+		})
+	}
 }
 
 // One hold can bring the next: zold, which Git dropped, is held for a late container and keeps the subnet front is to
@@ -383,7 +415,7 @@ func TestANetworkPodcdCannotCheckIsHeld(t *testing.T) {
 			delete(h.apps, "cache")
 			h.onNet = func(string) { h.inspectErr = errors.New("injected: cannot connect") }
 			r.pass("reconcile")
-			if h.nets["front"] == nil || did(h, "apply network front2") || !strings.Contains(r.lastErr, `which network "front" keeps while podcd holds it; give "front2" another subnet`) {
+			if h.nets["front"] == nil || did(h, "apply network front2") || !strings.Contains(r.lastErr, `which network "front" still has; podcd tries again on the next pass`) || strings.Contains(r.lastErr, "another subnet") {
 				t.Fatalf("want both networks held, got calls %v, error %s", h.calls, r.lastErr)
 			}
 			h.onNet, h.inspectErr = nil, nil
