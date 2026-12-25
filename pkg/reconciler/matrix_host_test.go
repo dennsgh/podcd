@@ -32,12 +32,15 @@ type mxHost struct {
 	broken      map[string]bool   // by spec hash: the version does not start
 	canceled    map[string]bool   // a cancelled outcome fires once per version
 	cancel      func()            // cancels the running pass
-	onNet       func(name string) // called as a network change starts, after the pass inspected the host
+	onNet       func(name string) // called as a network change or removal starts, after the pass inspected the host
+	onStop      func(name string) // called after the runtime checked the network again, before it stops anything
+	inspectErr  error             // what Inspect fails with
 	failCreates int               // how many network creations to come the runtime refuses
 
 	calls      []string     // this pass's runtime calls, for the pass log
 	probed     []string     // this pass's health probes
 	applies    []mxApplyRec // this pass's applies
+	heldNets   []string     // the networks the runtime held this pass
 	netStops   []mxStop     // this pass's stops by a network operation: nothing planned them for the app itself
 	violations []string     // what the host saw that breaks an invariant
 }
@@ -228,6 +231,9 @@ func (h *mxHost) Login(context.Context, string, string, string) error {
 func (h *mxHost) Logs(context.Context, string, int) (string, error) { return "", nil }
 
 func (h *mxHost) Inspect(context.Context) (model.ActualState, error) {
+	if h.inspectErr != nil {
+		return model.ActualState{}, h.inspectErr
+	}
 	st := model.ActualState{Runtime: h.Name(), Apps: map[string]model.ActualApp{}, Networks: map[string]model.ActualNetwork{}}
 	for name, a := range h.apps {
 		cur := model.ActualApp{Name: name, Managed: a.marker != nil && !a.marker.corrupt && !h.docker, UnitName: renderer.ServiceName(name), UnitState: model.UnitMissing}
@@ -533,7 +539,23 @@ func (h *mxHost) stopLabelled(net string) []string {
 	return stopped
 }
 
-func (h *mxHost) ApplyNetwork(_ context.Context, net model.Network) error {
+// attach puts a container that is not podcd's, stray, on a network the host has.
+func (h *mxHost) attach(network string) {
+	if n := h.nets[network]; n != nil && n.exists && h.apps["stray"] == nil {
+		h.apps["stray"] = &mxApp{foreign: true, ctr: &mxCtr{spec: "stray", state: "running", nets: map[string]int{network: n.gen}, orphan: true}}
+	}
+}
+
+// recheck is runtime.RecheckNetwork, and records the network it holds.
+func (h *mxHost) recheck(ctx context.Context, network string) error {
+	err := runtime.RecheckNetwork(ctx, h, network)
+	if held := (*runtime.NetworkHeldError)(nil); errors.As(err, &held) {
+		h.heldNets = append(h.heldNets, network)
+	}
+	return err
+}
+
+func (h *mxHost) ApplyNetwork(ctx context.Context, net model.Network) error {
 	h.calls = append(h.calls, "apply network "+net.Name)
 	u, err := h.rend.RenderNetwork(net)
 	if err != nil {
@@ -552,7 +574,15 @@ func (h *mxHost) ApplyNetwork(_ context.Context, net model.Network) error {
 		h.onNet(net.Name)
 	}
 	recreate, old := n.unit != nil, n.unit
-	n.unit = u.Content                // written first, as both runtimes do
+	if recreate { // before anything is written, as both runtimes do
+		if err := h.recheck(ctx, net.Name); err != nil {
+			return err
+		}
+	}
+	if h.onStop != nil {
+		h.onStop(net.Name)
+	}
+	n.unit = u.Content                // written before the stop, as both runtimes do
 	failed := func(err error) error { // a recreate that fails puts the previous network back from the old unit, and checks it
 		if err == nil || !recreate {
 			return err
@@ -594,7 +624,19 @@ func (h *mxHost) ApplyNetwork(_ context.Context, net model.Network) error {
 	return nil
 }
 
-func (h *mxHost) RemoveNetwork(_ context.Context, name string) error {
+func (h *mxHost) StartNetwork(_ context.Context, net model.Network) error {
+	h.calls = append(h.calls, "start network "+net.Name)
+	if h.onNet != nil {
+		h.onNet(net.Name)
+	}
+	if h.nets[net.Name].exists {
+		return nil
+	}
+	h.stopDependents(net.Name) // the service of a network that is gone is still active: it is stopped first
+	return h.createNet(net.Name)
+}
+
+func (h *mxHost) RemoveNetwork(ctx context.Context, name string) error {
 	h.calls = append(h.calls, "remove network "+name)
 	n := h.nets[name]
 	if n == nil {
@@ -603,6 +645,12 @@ func (h *mxHost) RemoveNetwork(_ context.Context, name string) error {
 	if n.foreign {
 		h.violations = append(h.violations, "inv2: remove network touched "+name+", whose unit is foreign")
 		return fmt.Errorf("network %s: refused by the fake host", name)
+	}
+	if h.onNet != nil {
+		h.onNet(name)
+	}
+	if err := h.recheck(ctx, name); err != nil {
+		return err
 	}
 	for _, app := range h.runningOn(name) {
 		if h.apps[app].unowned() {

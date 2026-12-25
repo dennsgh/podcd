@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 
 	"github.com/podcd/podcd/pkg/model"
 	"github.com/podcd/podcd/pkg/renderer"
@@ -60,11 +61,18 @@ type Runtime interface {
 	// ApplyNetwork makes one network exist as specified. Like Apply, it is
 	// safe to call when the network already exists and is already correct.
 	// A network whose definition changed is recreated, which stops every
-	// application on it; the planner restarts those afterwards.
+	// application on it; the planner restarts those afterwards. Before a
+	// recreate stops anything it checks the network again (RecheckNetwork).
 	ApplyNetwork(ctx context.Context, net model.Network) error
 
+	// StartNetwork brings back a network whose definition on disk is the
+	// specified one. It creates a network that is missing, and leaves one that
+	// exists and everything on it alone.
+	StartNetwork(ctx context.Context, net model.Network) error
+
 	// RemoveNetwork removes a network's definition and the network itself.
-	// It fails, rather than forces, when something still uses the network.
+	// It fails, rather than forces, when something still uses the network, and
+	// checks the network again (RecheckNetwork) before it stops anything.
 	RemoveNetwork(ctx context.Context, network string) error
 
 	// PruneImages removes every image no container uses and returns how many.
@@ -78,6 +86,53 @@ type Runtime interface {
 // ErrNetworkLost is in the error of a network recreate that failed and could not put the previous network back:
 // the network does not exist, and what ran on it cannot start.
 var ErrNetworkLost = errors.New("podcd could not restore the previous network")
+
+// NetworkHeldError is what ApplyNetwork (a recreate) and RemoveNetwork return when they changed and stopped nothing:
+// a container that no application of this config owns is on the network, or podcd could not verify what is. It is no
+// failed recreate.
+type NetworkHeldError struct {
+	Network    string
+	Containers []string // found on the network; empty with Err
+	Err        error    // why podcd could not verify what is attached: it found no container, nor that there is none
+}
+
+func (e *NetworkHeldError) Error() string {
+	return fmt.Sprintf("network %q is held: %s", e.Network, e.Why())
+}
+
+func (e *NetworkHeldError) Unwrap() error { return e.Err }
+
+// Why is the reason without the network's name. When podcd could not verify what is attached, the caller adds the next
+// step: a pass and a command try again in different ways.
+func (e *NetworkHeldError) Why() string {
+	if e.Err != nil {
+		return fmt.Sprintf("podcd could not verify which containers are attached to it (%v)", e.Err)
+	}
+	return AttachedReason(e.Containers)
+}
+
+// AttachedReason says why the containers on a network that are not podcd's hold it, and the next step.
+func AttachedReason(containers []string) string {
+	return fmt.Sprintf("container %q is attached and podcd does not manage it; remove it from the network to continue", strings.Join(containers, `", "`))
+}
+
+// RecheckNetwork reads the host again, right before a network is recreated or removed: a container may be attached
+// since the pass inspected it. The ownership rules are Inspect's. The error is a *NetworkHeldError, or that of a
+// cancelled ctx.
+func RecheckNetwork(ctx context.Context, rt Runtime, network string) error {
+	st, err := rt.Inspect(ctx)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil {
+		return &NetworkHeldError{Network: network, Err: err}
+	}
+	cur := st.Networks[network]
+	if cur.Exists && len(cur.Attached) > 0 {
+		return &NetworkHeldError{Network: network, Containers: cur.Attached}
+	}
+	return nil
+}
 
 // CheckOwnership marks, after Inspect, an application whose evidence disagrees as an ownership conflict: a unit file
 // without podcd's header whose application podcd-labelled containers name, or a unit file named after one application

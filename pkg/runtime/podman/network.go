@@ -90,6 +90,7 @@ func (r *Runtime) readAttached(ctx context.Context, state *model.ActualState) er
 		return fmt.Errorf("listing the containers on each network: %w", err)
 	}
 	var raw []struct {
+		ID       string            `json:"Id"`
 		Names    []string          `json:"Names"`
 		Networks []string          `json:"Networks"`
 		PodName  string            `json:"PodName"`
@@ -101,12 +102,16 @@ func (r *Runtime) readAttached(ctx context.Context, state *model.ActualState) er
 		}
 	}
 	for _, c := range raw {
-		if state.Apps[cmp.Or(c.Labels[config.LabelApp], c.PodName)].Managed || len(c.Names) == 0 {
+		if state.Apps[cmp.Or(c.Labels[config.LabelApp], c.PodName)].Managed {
 			continue
+		}
+		name := c.ID // one podman lists without a name is on the network all the same
+		if len(c.Names) > 0 {
+			name = c.Names[0]
 		}
 		for _, n := range c.Networks {
 			if net, ok := state.Networks[n]; ok {
-				net.Attached = append(net.Attached, c.Names[0])
+				net.Attached = append(net.Attached, name)
 				slices.Sort(net.Attached)
 				state.Networks[n] = net
 			}
@@ -170,7 +175,9 @@ func (r *Runtime) fillNetworkUnitStates(ctx context.Context, state *model.Actual
 
 // ApplyNetwork writes a network's unit and starts it. An existing unit means
 // a change: stop the service (and its pods), remove the network, start again.
-// Without a unit, an existing podman network is adopted as is.
+// Without a unit, an existing podman network is adopted as is. A container
+// attached since the pass inspected the host holds a recreate: nothing is
+// written or stopped, and the error is a *runtime.NetworkHeldError.
 func (r *Runtime) ApplyNetwork(ctx context.Context, net model.Network) (err error) {
 	unit, err := r.rend.RenderNetwork(net)
 	if err != nil {
@@ -178,6 +185,11 @@ func (r *Runtime) ApplyNetwork(ctx context.Context, net model.Network) (err erro
 	}
 	old, readErr := os.ReadFile(unit.Path)
 	recreate := readErr == nil
+	if recreate {
+		if err := runtime.RecheckNetwork(ctx, r, net.Name); err != nil {
+			return err
+		}
+	}
 
 	if err := atomicfile.Write(unit.Path, unit.Content, 0o644); err != nil {
 		return fmt.Errorf("writing unit for network %s: %w", net.Name, err)
@@ -213,6 +225,28 @@ func (r *Runtime) ApplyNetwork(ctx context.Context, net model.Network) (err erro
 	return nil
 }
 
+// StartNetwork starts the network's service: Quadlet creates a network that is missing and keeps one that exists. The
+// service stays active after its network is gone, and starting it then does nothing: it is stopped first.
+func (r *Runtime) StartNetwork(ctx context.Context, net model.Network) error {
+	existing, _, err := r.listNetworks(ctx)
+	if err != nil {
+		return err
+	}
+	if err := r.daemonReload(ctx); err != nil {
+		return err
+	}
+	service := renderer.NetworkServiceName(net.Name)
+	if _, exists := existing[net.Name]; !exists {
+		if _, err := r.systemctlRun(ctx, "stop", service); err != nil && !unitUnknown(err) {
+			return fmt.Errorf("stopping %s: %w", service, err)
+		}
+	}
+	if _, err := r.systemctlRun(ctx, "start", service); err != nil {
+		return fmt.Errorf("starting %s: %w", service, err)
+	}
+	return nil
+}
+
 // restoreNetwork writes the unit a failed recreate replaced and starts it: the network is created as it was, or kept
 // if it was never removed. It is back only when podman lists it.
 func (r *Runtime) restoreNetwork(ctx context.Context, name string, unit renderer.NetworkUnit, old []byte) error {
@@ -233,8 +267,12 @@ func (r *Runtime) restoreNetwork(ctx context.Context, name string, unit renderer
 }
 
 // RemoveNetwork stops the unit, removes the network if podcd created it (an adopted one is left alone), never
-// forcing, and deletes the unit. The unit stays until the network is gone: a removal that fails is tried again.
+// forcing, and deletes the unit. The unit stays until the network is gone: a removal that fails is tried again. A
+// container attached since the pass inspected the host holds it, as in ApplyNetwork.
 func (r *Runtime) RemoveNetwork(ctx context.Context, network string) error {
+	if err := runtime.RecheckNetwork(ctx, r, network); err != nil {
+		return err
+	}
 	service := renderer.NetworkServiceName(network)
 	if _, err := r.systemctlRun(ctx, "stop", service); err != nil && !unitUnknown(err) {
 		return fmt.Errorf("stopping %s: %w", service, err)

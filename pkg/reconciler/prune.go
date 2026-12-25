@@ -10,6 +10,7 @@ import (
 
 	"github.com/podcd/podcd/pkg/model"
 	"github.com/podcd/podcd/pkg/planner"
+	"github.com/podcd/podcd/pkg/runtime"
 )
 
 // RemoveResult is what one Remove or Prune call did, application by application.
@@ -66,7 +67,9 @@ func (e *Engine) Remove(ctx context.Context, names []string, all bool) (RemoveRe
 	res := e.removeApps(ctx, apps, networks, actual)
 	if all {
 		res.Unverified = Unverified(actual)
-		_, res.InUse = removableNetworks(actual, apps, nil)
+		_, inUse := removableNetworks(actual, apps, nil)
+		res.InUse = append(res.InUse, inUse...)
+		sort.Strings(res.InUse)
 	}
 	return res, nil
 }
@@ -117,7 +120,8 @@ func (e *Engine) Prune(ctx context.Context) (RemoveResult, error) {
 		return RemoveResult{Failed: map[string]error{}}, err
 	}
 	res := e.removeApps(ctx, apps, networks, actual)
-	res.Unverified, res.InUse = Unverified(actual), inUse
+	res.Unverified, res.InUse = Unverified(actual), append(res.InUse, inUse...)
+	sort.Strings(res.InUse)
 	return res, nil
 }
 
@@ -141,7 +145,7 @@ func removableNetworks(actual model.ActualState, leaving []string, keep map[stri
 				why = append(why, "application "+strings.Join(apps, ", ")+" uses it")
 			}
 			if c := actual.Networks[n].Attached; len(c) > 0 {
-				why = append(why, fmt.Sprintf("container %q is attached", strings.Join(c, `", "`)))
+				why = append(why, attachedTo(c))
 			}
 			if len(why) == 0 {
 				remove = append(remove, n)
@@ -151,6 +155,10 @@ func removableNetworks(actual model.ActualState, leaving []string, keep map[stri
 		}
 	}
 	return remove, inUse
+}
+
+func attachedTo(containers []string) string {
+	return fmt.Sprintf("container %q is attached", strings.Join(containers, `", "`))
 }
 
 // removeApps removes the named managed applications, then networks; caller holds the lock.
@@ -210,7 +218,17 @@ func (e *Engine) removeApps(ctx context.Context, targets, networks []string, act
 			continue
 		}
 		e.log.Warn("removing network", "network", name)
-		if err := e.rt.RemoveNetwork(ctx, name); err != nil {
+		err := e.rt.RemoveNetwork(ctx, name)
+		var held *runtime.NetworkHeldError
+		if errors.As(err, &held) && len(held.Containers) > 0 { // attached since the inspect: in use, as one seen before
+			e.log.Warn("keeping the network", "network", name, "reason", held.Why())
+			res.InUse = append(res.InUse, name+" ("+attachedTo(held.Containers)+")")
+			continue
+		}
+		if held != nil {
+			err = fmt.Errorf("%w; run the command again", err)
+		}
+		if err != nil {
 			res.Failed["network "+name] = err
 			e.log.Error("could not remove network", "network", name, "error", err)
 			continue

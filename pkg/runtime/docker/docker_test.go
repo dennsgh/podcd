@@ -686,7 +686,7 @@ func TestApplyNetworkCreatesAdoptsAndRecreates(t *testing.T) {
 				return `{"Name":"backend","Labels":"io.podcd.managed=true,io.podcd.network=backend"}` + "\n", nil
 			}
 			return "", nil
-		case args[0] == "ps":
+		case args[0] == "ps" && args[1] == "--quiet":
 			return "c1\nc2\n", nil
 		}
 		return "", nil
@@ -740,7 +740,7 @@ func TestApplyNetworkCreatesAdoptsAndRecreates(t *testing.T) {
 
 func TestRemoveNetworkTolerantOfMissing(t *testing.T) {
 	r, _ := newRuntime(t, func(_ string, args []string) (string, error) {
-		if args[1] == "ls" {
+		if args[0] == "ps" || args[1] == "ls" {
 			return "", nil
 		}
 		return "", errors.New("Error response from daemon: No such network: backend")
@@ -756,9 +756,12 @@ func TestRemoveNetworkTolerantOfMissing(t *testing.T) {
 		if args[1] == "ls" {
 			return `{"Name":"backend","Labels":"io.podcd.network=backend"}` + "\n", nil
 		}
+		if args[0] == "ps" {
+			return "", nil
+		}
 		return "", errors.New("network backend has active endpoints")
 	})
-	if err := r2.RemoveNetwork(context.Background(), "backend"); err == nil {
+	if err := r2.RemoveNetwork(context.Background(), "backend"); err == nil || !strings.Contains(err.Error(), "active endpoints") {
 		t.Fatal("a network in use is not forced")
 	}
 	r3, f3 := newRuntime(t, func(_ string, args []string) (string, error) {
@@ -1039,6 +1042,78 @@ func TestInspectRecordsTheContainersItDoesNotManageOnANetwork(t *testing.T) {
 	psErr = errors.New("cannot connect to the docker daemon")
 	if _, err := r.Inspect(context.Background()); err == nil || !strings.Contains(err.Error(), "listing the containers on each network") {
 		t.Fatalf("a failed query fails the inspect, got %v", err)
+	}
+}
+
+// A container attached since the pass inspected the host, or a daemon podcd cannot read, holds a recreate and a
+// removal: nothing is written, stopped or removed. The application's own containers hold nothing.
+func TestAContainerAttachedLateHoldsTheNetwork(t *testing.T) {
+	const own = `{"Names":"web-nginx","Networks":"front","Labels":"io.podcd.app=web,io.podcd.managed=true"}` + "\n"
+	for name, tc := range map[string]struct {
+		ps    string
+		psErr error
+		want  string // "": the network is changed
+	}{
+		"a container":           {ps: own + `{"Names":"stray","Networks":"bridge,front","Labels":""}`, want: `network "front" is held: container "stray" is attached and podcd does not manage it; remove it from the network to continue`},
+		"only podcd's label":    {ps: own + `{"Names":"ghost","Networks":"front","Labels":"io.podcd.app=ghost,io.podcd.managed=true"}`, want: `container "ghost" is attached`},
+		"on another network":    {ps: own + `{"Names":"stray","Networks":"bridge","Labels":""}`},
+		"a truncated answer":    {ps: own + `{"Names":"stray","Netw`, want: `network "front" is held: podcd could not verify which containers are attached to it (`},
+		"docker cannot be read": {psErr: errors.New("cannot connect to the docker daemon"), want: `network "front" is held: podcd could not verify which containers are attached to it (`},
+	} {
+		for op, change := range map[string]func(*Runtime) error{
+			"recreate": func(r *Runtime) error {
+				return r.ApplyNetwork(context.Background(), model.Network{Name: "front", Internal: true})
+			},
+			"removal": func(r *Runtime) error { return r.RemoveNetwork(context.Background(), "front") },
+		} {
+			t.Run(op+"/"+name, func(t *testing.T) {
+				r, f := newRuntime(t, func(_ string, args []string) (string, error) {
+					switch joined := strings.Join(args, " "); {
+					case strings.HasPrefix(joined, "network ls"):
+						return `{"Name":"front","Labels":"io.podcd.managed=true,io.podcd.network=front"}` + "\n", nil
+					case joined == "ps --all --format {{json .}}":
+						return tc.ps, tc.psErr
+					case strings.HasPrefix(joined, "ps --quiet"):
+						return "c1\n", nil
+					}
+					return "", nil
+				})
+				writeRecord(t, r, app("web"), true)
+				writeNetworkRecord(t, r, "front")
+				path := filepath.Join(r.unitDir, renderer.NetworkFileName("front"))
+				old, _ := os.ReadFile(path)
+				err := change(r)
+				if tc.want == "" {
+					if err != nil || !f.has("stop c1") || !f.has("network rm front") {
+						t.Fatalf("want the network changed, got %v, %+v", err, f.calls)
+					}
+					return
+				}
+				var held *runtime.NetworkHeldError
+				if !errors.As(err, &held) || held.Network != "front" || !strings.Contains(err.Error(), tc.want) || !errors.Is(err, tc.psErr) && tc.psErr != nil {
+					t.Fatalf("want %q, got %v", tc.want, err)
+				}
+				if content, _ := os.ReadFile(path); string(content) != string(old) || f.has("stop ") || f.has("network rm") || f.has("network create") {
+					t.Fatalf("want nothing changed, got %+v and record\n%s", f.calls, content)
+				}
+			})
+		}
+	}
+}
+
+// A network that is Git's already is created if docker lost it, and left alone, with whatever is on it, if not.
+func TestStartNetwork(t *testing.T) {
+	for listed, create := range map[string]bool{`{"Name":"front","Labels":""}` + "\n": false, "": true} {
+		r, f := newRuntime(t, func(_ string, args []string) (string, error) {
+			if strings.HasPrefix(strings.Join(args, " "), "network ls") {
+				return listed, nil
+			}
+			return "", nil
+		})
+		writeNetworkRecord(t, r, "front")
+		if err := r.StartNetwork(context.Background(), model.Network{Name: "front"}); err != nil || f.has("network create") != create || f.has("stop ") || f.has("network rm") {
+			t.Errorf("docker lists %q: want created %v and nothing stopped, got %+v, %v", listed, create, f.calls, err)
+		}
 	}
 }
 
