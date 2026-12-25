@@ -204,7 +204,7 @@ func planNetworks(desired model.DesiredState, actual model.ActualState, rend *re
 		if apps := append(Users(name, actual, opts.Protected), Users(name, actual, opts.Degraded)...); len(apps) > 0 {
 			slices.Sort(apps)
 			plan.Actions = append(plan.Actions, model.Action{Type: model.ActionNoOp, Kind: model.KindNetwork, App: name,
-				Reason: "kept: no longer needed by anything in Git, but application " + strings.Join(slices.Compact(apps), ", ") + " on this host still uses it"})
+				Reason: StillUsed(slices.Compact(apps))})
 			continue
 		}
 		if !opts.Prune {
@@ -301,6 +301,11 @@ func Users[V any](network string, actual model.ActualState, apps map[string]V) [
 		}
 	}
 	return out
+}
+
+// StillUsed is why podcd keeps a network Git dropped: these applications run on it.
+func StillUsed(apps []string) string {
+	return "kept: no longer needed by anything in Git, but application " + strings.Join(apps, ", ") + " on this host still uses it"
 }
 
 // changedNetworks lists an application's networks this plan recreates, sorted.

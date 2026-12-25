@@ -366,6 +366,9 @@ func TestANetworkAWaitingApplicationIsStillOnStays(t *testing.T) {
 				!strings.Contains(r.lastErr, `application "api" waits for network "front2"`) {
 				t.Fatalf("want api still running on front, got calls %v, error %s, %v", h.calls, r.lastErr, r.violations)
 			}
+			if st, _ := r.store.Load(); st.Retained["front"] != "kept: no longer needed by anything in Git, but application api on this host still uses it" {
+				t.Fatalf("want podcd status to list front as kept, got %v", st.Retained)
+			}
 			r.pass("reconcile")
 			if r.lastErr != "" || !r.runsGit("api") || h.nets["front"] != nil {
 				t.Fatalf("want api moved to front2 and front removed, got %s", r.lastErr)
@@ -389,6 +392,26 @@ func TestANetworkAWaitingApplicationIsStillOnStays(t *testing.T) {
 			if len(h.netStops) > 0 || h.apps["api"].ctr != api || h.nets["front"] == nil || did(h, "remove network front") || len(r.violations) > 0 ||
 				!strings.Contains(r.lastErr, `application "api": network "back" is held: `) {
 				t.Fatalf("want api still running on front, got calls %v, error %s, %v", h.calls, r.lastErr, r.violations)
+			}
+			// front is kept, as in the next pass, which sees the container from the start: status, plan and error agree.
+			const kept = "kept: no longer needed by anything in Git, but application api on this host still uses it"
+			first := r.lastErr
+			for pass := range 2 {
+				if pass == 1 {
+					r.pass("reconcile")
+				}
+				st, _ := r.store.Load()
+				res, _ := r.e.Plan(context.Background())
+				planned := slices.ContainsFunc(res.Plan.Actions, func(a model.Action) bool { return a.Kind == model.KindNetwork && a.App == "front" && a.Reason == kept })
+				if st.Retained["front"] != kept || !planned || r.lastErr != first || strings.Contains(first, `network "front"`) {
+					t.Fatalf("pass %d: want front kept in the status and the plan, and no part of the error, got %v, %v, %s", pass, st.Retained, res.Plan.Actions, r.lastErr)
+				}
+			}
+			h.onNet = nil
+			delete(h.apps, "stray")
+			r.pass("reconcile")
+			if st, _ := r.store.Load(); r.lastErr != "" || h.nets["front"] != nil || st.Retained["front"] != "" || !r.runsGit("api") {
+				t.Fatalf("want api moved to back and front removed, got calls %v, error %s, %v", h.calls, r.lastErr, st.Retained)
 			}
 		})
 	}

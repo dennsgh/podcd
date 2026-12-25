@@ -120,7 +120,7 @@ Kept:
 
 | Why | Until |
 |---|---|
-| Git dropped it, and a refused or degraded application uses it, or with `prune: false` a foreign one: `application X on this host still uses it` | that application is no longer refused or degraded, or is removed or moved off the network |
+| Git dropped it, and an application that is refused, degraded or waiting for another network uses it, or with `prune: false` a foreign one: `application X on this host still uses it` | that application is no longer refused or degraded, its update has run, or it is removed or moved off the network |
 | Git dropped it, `prune: false`, and none of those uses it (applications podcd manages, extraneous ones and attached containers included): `no longer needed by anything in Git, but pruning is disabled` | `prune: true`, or `podcd prune` |
 
 A network that has Git's version but is missing or whose service is down is not recreated: podcd starts it, and no container holds that.

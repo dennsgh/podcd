@@ -792,6 +792,7 @@ func (e *Engine) apply(ctx context.Context, plan model.Plan, desired model.Desir
 			}
 			if apps := planner.Users(action.App, late.actual, waiting); action.Type == model.ActionDelete && len(apps) > 0 {
 				e.log.Info("keeping the network: the update that leaves it waits for another network", "network", action.App, "apps", strings.Join(apps, ", "))
+				st.Retained[action.App] = planner.StillUsed(apps) // as the next pass plans it
 				continue
 			}
 			err := e.applyNetwork(ctx, action)
