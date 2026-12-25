@@ -724,10 +724,11 @@ func (e *Engine) login(ctx context.Context, desired model.DesiredState) error {
 }
 
 // apply executes the plan, one action at a time, loudly. retried joins the rollbacks of degraded applications tried
-// once more (podcd reconcile, degradedRetryInterval), the failed restarts of applications Git no longer declares, and
-// the failed recoveries of interrupted updates: each is tried, and they alone do not stop the pass. An application
-// whose recovery failed does nothing more this pass. A network change that fails stays pending: the pass goes on and
-// fails with it, and an application joining that network keeps its version. A network the runtime holds goes to late.
+// once more (podcd reconcile, degradedRetryInterval), the failed restarts and the failed recoveries of interrupted
+// updates: each is tried, and they alone do not stop the pass. An application whose recovery failed does nothing more
+// this pass; one whose restart failed still gets Git's version, and once that runs the restart is no failure. A network
+// change that fails stays pending: the pass goes on and fails with it, and an application joining that network keeps
+// its version. A network the runtime holds goes to late. The first other failure ends the pass.
 func (e *Engine) apply(ctx context.Context, plan model.Plan, desired model.DesiredState, late *lateHolds, st *state.State) (applied []model.Action, retried, err error) {
 	rev := desired.RevisionString()
 	var retries, dropped, pending []error // pending: network changes that failed, and what waits for them
@@ -735,7 +736,14 @@ func (e *Engine) apply(ctx context.Context, plan model.Plan, desired model.Desir
 	waiting := map[string]bool{} // applications whose update waits for a network: they stay on the networks they are on
 	stopped := map[string]bool{} // networks a recreate was tried on, whether or not it failed: it may have taken them down
 	restarted := map[string]bool{}
-	defer func() { retried = errors.Join(append(retries, dropped...)...) }()
+	failedRestarts := map[string]error{} // by application, until Git's version of it runs
+	defer func() {
+		for _, app := range slices.Sorted(maps.Keys(failedRestarts)) {
+			dropped = append(dropped, failedRestarts[app])
+		}
+		retried = errors.Join(append(retries, dropped...)...)
+		err = errors.Join(append(pending, err)...)
+	}()
 
 	for _, action := range plan.Actions {
 		if action.Type == model.ActionNoOp {
@@ -881,6 +889,7 @@ func (e *Engine) apply(ctx context.Context, plan model.Plan, desired model.Desir
 				return applied, nil, fmt.Errorf("applying %s: %w", action.App, err)
 			}
 			st.RecordApplied(*action.Application, rev, time.Now())
+			delete(failedRestarts, action.App)
 
 		case model.ActionRestart:
 			e.log.Info("restarting application", "app", action.App, "reason", action.Reason)
@@ -890,18 +899,22 @@ func (e *Engine) apply(ctx context.Context, plan model.Plan, desired model.Desir
 				e.log.Warn("restarted with a warning", "app", action.App, "warning", err)
 				err = nil
 			}
-			if err != nil && (action.Application == nil || errors.Is(err, runtime.ErrRecovery)) && ctx.Err() == nil { // the others go on
-				recovering[action.App] = errors.Is(err, runtime.ErrRecovery)
-				dropped = append(dropped, fmt.Errorf("restarting %s: %w", action.App, err))
-				continue
-			}
 			if err != nil {
-				return applied, nil, fmt.Errorf("restarting %s: %w", action.App, err)
+				err = fmt.Errorf("restarting %s: %w", action.App, err)
+				if ctx.Err() != nil {
+					return applied, nil, err
+				}
+				e.log.Error("could not restart application", "app", action.App, "error", err)
+				if action.Application == nil || errors.Is(err, runtime.ErrRecovery) {
+					recovering[action.App] = errors.Is(err, runtime.ErrRecovery)
+				}
+				failedRestarts[action.App] = err
+				continue // the others go on
 			}
 		}
 		applied = append(applied, action)
 	}
-	return applied, nil, errors.Join(pending...)
+	return applied, nil, nil
 }
 
 // degraded maps the applications whose version is skipped this pass (retries used up, no retry due, not by hand) to

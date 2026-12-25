@@ -59,14 +59,14 @@ podcd recognizes its own network via its `.network` unit in `unitDir` (docker: i
 | update fails after the stop | previous version restored, running or stopped as it was; one try counted | not reached this pass | fails |
 | rollback of a failed update fails | down; the error says `restoring the previous version` | not reached this pass | fails |
 | create fails | not running | not reached this pass | fails |
-| delete, or restart of an application in Git, fails | as the failed command left it | not reached this pass | fails |
+| delete fails | as the failed command left it | not reached this pass | fails |
 | retry of a degraded application fails | stays degraded; one more try counted | reconciled | fails |
 | restore from an update marker fails | as the interrupted update left it (usually stopped); marker kept, tried again next pass | reconciled | fails |
-| restart of an application not in Git fails | as the failed restart left it | reconciled | fails |
+| restart fails | as the failed restart left it; if Git has another version, podcd applies it in the same pass | reconciled | fails, unless Git's version then runs |
 | network change fails | applications joining that network keep their current version | applications the recreate stopped restart on the version on disk, or stay down if the previous network is lost; the rest are reconciled | fails |
 | unhealthy after the pass | stays on the new version, unhealthy | reconciled | fails |
 
-podcd checks health only when the pass reaches every application and no network change failed. In the rows where the others are not reached, and in the network row, health is not checked that pass.
+podcd checks health only when the pass reaches every application and no network change failed. In the rows where the others are not reached, and in the network row, health is not checked that pass. An error that ends the pass also names the network changes that failed before it.
 
 ## Retry and degraded
 

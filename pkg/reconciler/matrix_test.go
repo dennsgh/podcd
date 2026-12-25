@@ -57,7 +57,7 @@ var (
 	mxNets     = []string{"none", "add", "delete", "rename-same", "rename-new", "subnet", "internal", "move", "both"}
 	mxHosts    = []string{"absent", "running", "stopped", "crash-loop", "crash-loop-deactivating", "unit-gone", "manifest-empty",
 		"interrupted", "interrupted-late", "out-of-sync", "degraded", "degraded-due", "conflict", "foreign", "foreign-net",
-		"interrupted-conflict", "interrupted-broken", "marker-corrupt", "marker-bad", "foreign-on-net", "foreign-labelled", "extraneous", "dropped-back", "invisible-on-net", "attached-late", "marker-stale", "marker-v1", "marker-v1-old"}
+		"interrupted-conflict", "interrupted-broken", "marker-corrupt", "marker-bad", "foreign-on-net", "foreign-labelled", "extraneous", "dropped-back", "invisible-on-net", "attached-late", "marker-stale", "marker-v1", "marker-v1-old", "no-restart"}
 	mxGits     = []string{"none", "update", "create", "delete-prune", "delete-keep"}
 	mxOutcomes = []string{"ok", "fail-pre", "rolled-back", "restore-failed", "cancelled", "exits"}
 )
@@ -249,7 +249,7 @@ func (fx *mxFixture) possible(c mxCell) bool {
 	case c.net == "add" && !slices.Contains([]string{"running", "unit-gone", "absent", "degraded"}, c.host):
 	case c.git == "update" && !slices.Contains([]string{"none", "subnet", "internal", "both"}, c.net): // the network change already updates api
 	case c.net == "internal" && (c.op != "reconcile" || !slices.Contains([]string{"running", "manifest-empty", "foreign-on-net", "invisible-on-net", "attached-late"}, c.host)): // as subnet, on fewer hosts
-	case c.net == "both" && (c.op != "reconcile" || !slices.Contains([]string{"running", "manifest-empty", "foreign-on-net", "invisible-on-net", "attached-late"}, c.host)): // attached-late: extra is recreated, then front held
+	case c.net == "both" && (c.op != "reconcile" || !slices.Contains([]string{"running", "manifest-empty", "foreign-on-net", "invisible-on-net", "attached-late", "no-restart"}, c.host)): // attached-late: extra is recreated, then front held
 	case c.host == "attached-late" && (c.git == "create" || c.op == "reconcile" && (c.net == "none" || c.net == "add") || !slices.Contains([]string{"ok", "fail-pre", "rolled-back"}, c.out)): // a network of the host must change
 	case c.out == "cancelled" && !slices.Contains([]string{"running", "degraded-due", "interrupted"}, c.host):
 	case deleted && !slices.Contains([]string{"running", "crash-loop", "unit-gone", "interrupted", "conflict", "interrupted-broken", "marker-corrupt", "marker-bad", "foreign-on-net", "foreign-labelled", "extraneous", "attached-late", "marker-stale"}, c.host):
@@ -261,6 +261,7 @@ func (fx *mxFixture) possible(c mxCell) bool {
 	case c.host == "marker-v1" && (c.op != "reconcile" || !fx.updating(c) || c.net != "none"):
 	case c.host == "marker-v1-old" && (c.op != "reconcile" || c.net != "none" || c.git != "none" && c.git != "update" || c.out != "ok"):
 	case c.host == "invisible-on-net" && (c.op != "reconcile" || !slices.Contains([]string{"none", "subnet", "internal", "both"}, c.net) || c.git != "none" && c.git != "update"):
+	case c.host == "no-restart" && (c.op != "reconcile" || c.net != "subnet" && c.net != "both" || c.git != "none" && c.git != "update" || c.out != "ok"): // a recreate must restart it
 	case c.host == "conflict" && c.git != "none" && c.git != "delete-prune", c.host == "interrupted-conflict" && c.git != "none":
 	case c.op == "remove-all" && (c.net != "none" || c.git != "none" || c.out != "ok" ||
 		!slices.Contains([]string{"running", "unit-gone", "conflict", "foreign-on-net", "foreign-labelled", "attached-late"}, c.host)):
@@ -336,6 +337,9 @@ func (fx *mxFixture) seed(t *testing.T, c mxCell, h *mxHost, store *mxStore) {
 		old := v1
 		old.Name = "old"
 		install(old, true)
+	case "no-restart": // runs, and does not start again once stopped
+		install(v1, true)
+		h.broken[v1.SpecHash()] = true
 	case "stopped":
 		install(v1, false)
 	case "crash-loop", "crash-loop-deactivating":
@@ -631,8 +635,8 @@ func (r *mxRun) checkRestarted(ranBefore map[string]string) {
 		a := r.h.apps[name]
 		if a == nil || a.ctr != nil && a.ctr.state != "exited" || slices.ContainsFunc(r.h.applies, func(ap mxApplyRec) bool {
 			return ap.app == name && ap.err != nil && (ap.ranBefore != "" || strings.Contains(ap.err.Error(), "restoring the previous version"))
-		}) {
-			continue // gone with Git, or its own failed update, which inv3 judges
+		}) || strings.Contains(r.lastErr, "restarting "+name+": ") {
+			continue // gone with Git, its own failed update, which inv3 judges, or its own failed restart, which the error names
 		}
 		cause := "an action of this pass"
 		for _, call := range r.h.calls {
